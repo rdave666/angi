@@ -153,7 +153,6 @@ class CustomToolTest {
         assertFalse(repo.delete("tool_one"))
         assertEquals(listOf("tool_two"), repo.load().map { it.name })
         dir.deleteRecursively()
-        }
     }
 
     @Test
