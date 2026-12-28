@@ -115,7 +115,7 @@ class CustomToolTest {
         assertNull(renderHttpUrl(spec, mapOf("query" to "ok"))) // missing extra
         assertNull(renderHttpUrl(spec.copy(urlTemplate = "https://evil.example/{query}"), mapOf("query" to "ok", "extra" to "e")))
 
-        val shell = shellSpec("printf '%s' {message}")
+        val shell = shellSpec(commandTemplate = "printf '%s' {message}")
         assertEquals("printf '%s' 'it'\\''s; rm -rf /'", renderShellCommand(shell, mapOf("message" to "it's; rm -rf /")))
         assertNull(renderShellCommand(shell, emptyMap()))
     }

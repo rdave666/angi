@@ -112,7 +112,7 @@ class AndroidSystemToolsTest {
     fun `open settings launches real action intents with new task flag`() = runBlocking {
         val tool = OpenSettingsTool(app)
         assertTrue(tool.definition.requiresUserConfirmation)
-        val shadow = Shadows.shadowOf(app.applicationContext)
+        val shadow = Shadows.shadowOf(app)
 
         val invalid = tool.execute(mapOf("section" to "unknown"))
         assertEquals("INVALID_ARGUMENTS", invalid.error)
@@ -130,7 +130,7 @@ class AndroidSystemToolsTest {
             assertTrue("Failed to open '$section': ${result.output}", result.isSuccess)
             val started = shadow.getNextStartedActivity()
             assertEquals(expectedAction, started.action)
-            assertTrue(started.flags and Intent.FLAG_ACTIVITY_NEW_TASK != 0)
+            assertTrue((started.flags and Intent.FLAG_ACTIVITY_NEW_TASK) != 0)
         }
     }
 
