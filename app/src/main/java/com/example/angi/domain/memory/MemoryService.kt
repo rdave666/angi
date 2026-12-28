@@ -206,7 +206,14 @@ class MemoryService(
         if (rawJsonArray.isBlank()) return emptyList()
         val saved = LinkedHashMap<String, MemoryEntry>()
         for (element in splitJsonArrayElements(rawJsonArray).take(MAX_LLM_ITEMS)) {
-            val fields = runCatching { parseJsonFields(element) }.getOrDefault(emptyMap())
+            val fields = runCatching {
+                val trimmed = element.trim()
+                if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+                    parseJsonFields(trimmed.substring(1, trimmed.length - 1))
+                } else {
+                    emptyMap()
+                }
+            }.getOrDefault(emptyMap())
             val content = cleanStatement(fields["content"] ?: continue)
             if (content.length < 3) continue
             val kind = fields["kind"]?.let { raw ->

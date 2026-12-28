@@ -153,10 +153,12 @@ class CustomToolTest {
         assertFalse(repo.delete("tool_one"))
         assertEquals(listOf("tool_two"), repo.load().map { it.name })
         dir.deleteRecursively()
+        }
     }
 
     @Test
-    fun `dynamic provider syncs updates removes stale tools and delegates shell`() = runBlocking {
+    fun `dynamic provider syncs updates removes stale tools and delegates shell`() {
+        runBlocking {
         val dir = File(System.getProperty("java.io.tmpdir"), "angi-dynamic-${System.nanoTime()}")
         val repo = CustomToolRepository(File(dir, "tools.json"))
         val registry = ToolRegistry()
@@ -193,10 +195,12 @@ class CustomToolTest {
         assertEquals("SHELL_BRIDGE_UNAVAILABLE", result.error)
         assertTrue(result.output.contains("Shell bridge unavailable"))
         dir.deleteRecursively()
+        }
     }
 
     @Test
-    fun `http tool enforces SSRF allowlist userinfo redirect and body limit`() = runBlocking {
+    fun `http tool enforces SSRF allowlist userinfo redirect and body limit`() {
+        runBlocking {
         LocalHttpServer { path ->
             when {
                 path.startsWith("/big") -> "HTTP/1.1 200 OK\r\nContent-Length: 40000\r\nConnection: close\r\n\r\n" + "x".repeat(40000)
@@ -259,6 +263,7 @@ class CustomToolTest {
             assertTrue(big.output.length <= 32 * 1024 + 64)
             assertNotNull(big.output)
             dir.deleteRecursively()
+        }
         }
     }
 

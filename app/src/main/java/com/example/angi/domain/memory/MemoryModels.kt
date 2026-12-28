@@ -30,8 +30,7 @@ data class MemoryEntry(
     )
 
     fun displayLabel(): String {
-        val type = kind.name.lowercase().replaceFirstChar { it.uppercase() }
-        return "$type: $content"
+        return "${kind.name}: $content"
     }
 
     companion object {

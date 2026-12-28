@@ -17,7 +17,12 @@ object LocalToolCallParser {
         Regex("\\{\\s*\"tool\"\\s*:\\s*\"[^\"]+\"[\\s\\S]{0,4000}?\\}", RegexOption.IGNORE_CASE)
             .findAll(text).forEach { match -> candidates.add(match.value) }
         for (candidate in candidates) {
-            val parsed = parseObject(candidate) ?: continue
+            var parsed = parseObject(candidate)
+            if (parsed == null) {
+                // The candidate regex may truncate a single-line JSON object; parse from the full text.
+                parsed = parseObject(text)
+            }
+            if (parsed == null) continue
             val name = parsed["tool"] as? String ?: continue
             if (name !in availableToolNames) continue
             val args = (parsed["arguments"] as? Map<*, *>)?.mapKeys { it.key.toString() }.orEmpty()

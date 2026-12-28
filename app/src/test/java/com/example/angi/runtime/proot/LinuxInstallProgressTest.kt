@@ -145,7 +145,7 @@ class LinuxInstallProgressTest {
     fun `download progress mapping produces exact specified messages`() {
         assertEquals(
             "Resolving Debian ARM64 image…",
-            DiagnosticsViewModel.mapInstallStepToMessage(InstallStep.ResolveImage)
+            DiagnosticsViewModel.mapInstallStepToMessage(InstallStep.ResolveImage, distroName = "Debian")
         )
         assertEquals(
             "Downloading rootfs — 42%",
@@ -153,7 +153,7 @@ class LinuxInstallProgressTest {
         )
         assertEquals(
             "Extracting Debian filesystem…",
-            DiagnosticsViewModel.mapInstallStepToMessage(InstallStep.Extract)
+            DiagnosticsViewModel.mapInstallStepToMessage(InstallStep.Extract, distroName = "Debian")
         )
         assertEquals(
             "Configuring DNS / dpkg…",
@@ -177,7 +177,7 @@ class LinuxInstallProgressTest {
         )
         assertEquals(
             "Debian ready.",
-            DiagnosticsViewModel.mapInstallStepToMessage(InstallStep.Complete)
+            DiagnosticsViewModel.mapInstallStepToMessage(InstallStep.Complete, distroName = "Debian")
         )
     }
 
@@ -248,7 +248,7 @@ class LinuxInstallProgressTest {
         val finalState = viewModel.uiState.value
         assertFalse("installRunning must be false on complete", finalState.installRunning)
         assertEquals("Complete", finalState.currentInstallStage)
-        assertEquals("Debian ready.", finalState.currentInstallMessage)
+        assertEquals("Debian 12 (Bookworm) ready.", finalState.currentInstallMessage)
         assertNull(finalState.downloadProgress)
     }
 }

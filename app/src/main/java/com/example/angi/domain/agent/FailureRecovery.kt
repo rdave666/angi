@@ -60,7 +60,7 @@ object FailureRecovery {
         val signature = "${call.name}|${category.name}|${call.arguments.entries.sortedBy { it.key }.map { "${it.key}=${it.value}" }.joinToString(",")}"
         val repeated = priorSignatures.count { it == signature }
         val maxRetries = when (category) {
-            FailureCategory.INVALID_ARGUMENTS, FailureCategory.NETWORK, FailureCategory.TIMEOUT -> 1
+            FailureCategory.INVALID_ARGUMENTS, FailureCategory.NETWORK, FailureCategory.TIMEOUT -> 2
             FailureCategory.ENVIRONMENT_UNAVAILABLE -> 0
             FailureCategory.TOOL_DISABLED, FailureCategory.TOOL_NOT_FOUND, FailureCategory.CONFIRMATION_REQUIRED -> 0
             FailureCategory.EXECUTION_ERROR, FailureCategory.UNKNOWN -> 1

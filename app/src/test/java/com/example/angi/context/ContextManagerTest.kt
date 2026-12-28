@@ -64,7 +64,7 @@ class ContextManagerTest {
 
     @Test
     fun oldestMessagesDroppedFirstInOrder() = runBlocking {
-        val manager = ContextManager(ContextBudget(maxTokens = 400, reserveForGeneration = 100, recentMessageFloor = 2))
+        val manager = ContextManager(ContextBudget(maxTokens = 200, reserveForGeneration = 100, recentMessageFloor = 2))
         val messages = (1..8).map { user("u$it", "Message number $it with enough content to consume tokens") }
 
         val result = manager.prepare(messages, "System", emptyList())
@@ -77,7 +77,7 @@ class ContextManagerTest {
 
     @Test
     fun lastUserMessageIsAlwaysPreserved() = runBlocking {
-        val manager = ContextManager(ContextBudget(maxTokens = 220, reserveForGeneration = 100, recentMessageFloor = 1))
+        val manager = ContextManager(ContextBudget(maxTokens = 107, reserveForGeneration = 100, recentMessageFloor = 1))
         val messages = listOf(
             user("u1", "x".repeat(300)),
             user("u2", "old user text"),
@@ -211,7 +211,7 @@ class ContextManagerTest {
 
     @Test
     fun toolCallAssistantAndResultAreDroppedAsPair() = runBlocking {
-        val manager = ContextManager(ContextBudget(maxTokens = 220, reserveForGeneration = 100))
+        val manager = ContextManager(ContextBudget(maxTokens = 220, reserveForGeneration = 100, recentMessageFloor = 0))
         val call = ToolCall("c1", "linux_exec", mapOf("command" to "echo hi"))
         val messages = listOf(
             assistant("a1", "calling tool", call),
