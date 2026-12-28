@@ -1,7 +1,7 @@
 # ANGI — Current System State
 
 **Current App Version**: `0.2.11` (build `23`)
-**Current branch**: `feat/autonomous-agent-core` — pending CI verification and merge  
+**Current branch**: `main` (merged from `feat/autonomous-agent-core`) — CI green  
 **Last Updated**: 2026-12-28
 
 
@@ -12,7 +12,7 @@
 - **Tools & permissions**: 10 real Android system tools (battery, connectivity, clipboard, notification, settings, app launch/list, TTS, toast) plus persisted custom HTTP/shell tool manifests with host allowlists, strict placeholder escaping and no redirects. Sensitive actions require explicit approval in Chat.
 - **Rootless Kali**: selectable Kali Linux rolling ARM64 in the same canonical `filesDir/linux-sandbox` PRoot tree (no second runtime, no root), with consent-gated authorised security toolkit installation (`KaliAuthorizationPolicy`, 365-day expiry).
 - **Local/remote parity**: Chat input state now follows the selected local or external inference source; GenieX emits each tool request once per generation.
-- **Verification**: new JUnit4/Robolectric suites for agent core, memory, context, custom/Android tools, Kali spec/authorization and capability policy. Physical S23 acceptance still pending. Do not mark device-verified until run on hardware.
+- **Verification**: new JUnit4/Robolectric suites for agent core, memory, context, custom/Android tools, Kali spec/authorization and capability policy. CI (Build Android APK workflow) is green; the debug APK artifact is uploaded. Physical S23 acceptance still pending. Do not mark device-verified until run on hardware.
 
 ## Build 22 — Rootfs persistence + GLM base URL repair
 
