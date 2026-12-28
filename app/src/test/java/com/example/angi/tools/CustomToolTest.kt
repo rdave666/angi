@@ -81,9 +81,9 @@ class CustomToolTest {
     @Test
     fun `validator rejects undeclared placeholders and shell command chaining`() {
         assertTrue(CustomToolValidator.validate(httpSpec(urlTemplate = "https://api.example.com/{unknown}"))!!.contains("declared"))
-        assertTrue(CustomToolValidator.validate(shellSpec("echo {unknown}"))!!.contains("declared"))
-        assertTrue(CustomToolValidator.validate(shellSpec("echo {}"))!!.contains("malformed"))
-        assertTrue(CustomToolValidator.validate(shellSpec("echo {message}")) == null)
+        assertTrue(CustomToolValidator.validate(shellSpec(commandTemplate = "echo {unknown}"))!!.contains("declared"))
+        assertTrue(CustomToolValidator.validate(shellSpec(commandTemplate = "echo {}"))!!.contains("malformed"))
+        assertTrue(CustomToolValidator.validate(shellSpec(commandTemplate = "echo {message}")) == null)
         for (evil in listOf(
             "echo {message}; rm -rf /",
             "echo {message} && id",
@@ -95,7 +95,10 @@ class CustomToolTest {
             "echo {message} \$(id)",
             "echo {message}\nid"
         )) {
-            assertTrue("Expected rejection for '$evil'", CustomToolValidator.validate(shellSpec(evil)) != null)
+            assertTrue(
+                "Expected rejection for '$evil'",
+                CustomToolValidator.validate(shellSpec(commandTemplate = evil)) != null
+            )
         }
         assertTrue(CustomToolValidator.validate(httpSpec().copy(requiredParameters = listOf("missing")))!!.contains("Required"))
     }
