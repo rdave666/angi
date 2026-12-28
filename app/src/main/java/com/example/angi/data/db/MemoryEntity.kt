@@ -11,7 +11,13 @@ import androidx.room.Update
 import kotlinx.coroutines.flow.Flow
 
 /** Persistent, deduplicated memory record keyed by a normalized dedupe key. */
-@Entity(tableName = "memories")
+@Entity(
+    tableName = "memories",
+    indices = [
+        androidx.room.Index(value = ["key"], name = "index_memories_key"),
+        androidx.room.Index(value = ["updatedAt"], name = "index_memories_updatedAt")
+    ]
+)
 data class MemoryEntity(
     @PrimaryKey val id: String,
     val key: String,

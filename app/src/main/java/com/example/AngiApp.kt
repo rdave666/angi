@@ -113,7 +113,7 @@ class AngiApp : Application() {
             applicationContext,
             AngiDatabase::class.java,
             "angi_local.db"
-        ).addMigrations(AngiDatabase.MIGRATION_1_2)
+        ).addMigrations(AngiDatabase.MIGRATION_1_2, AngiDatabase.MIGRATION_2_3)
             .fallbackToDestructiveMigration()
             .build()
 

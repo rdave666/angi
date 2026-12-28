@@ -68,7 +68,7 @@ interface ModelDao {
 
 @Database(
     entities = [ConversationEntity::class, MessageEntity::class, ModelEntity::class, MemoryEntity::class],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class AngiDatabase : RoomDatabase() {
@@ -97,6 +97,18 @@ abstract class AngiDatabase : RoomDatabase() {
                     )
                     """.trimIndent()
                 )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_memories_key` ON `memories` (`key`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_memories_updatedAt` ON `memories` (`updatedAt`)")
+            }
+        }
+
+        /**
+         * Build 23 shipped the memories table migration but forgot to declare the indices on
+         * [MemoryEntity], causing a Room schema-validation crash on startup for upgraded DBs.
+         * Recreate the indices idempotently so both fresh and upgraded installs validate.
+         */
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("CREATE INDEX IF NOT EXISTS `index_memories_key` ON `memories` (`key`)")
                 db.execSQL("CREATE INDEX IF NOT EXISTS `index_memories_updatedAt` ON `memories` (`updatedAt`)")
             }
