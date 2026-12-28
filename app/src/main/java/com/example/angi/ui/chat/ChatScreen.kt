@@ -33,6 +33,7 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -42,6 +43,7 @@ import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
@@ -231,6 +233,7 @@ fun ChatScreen(
                                 is GenerationState.ExecutingTool -> "Executing tool '${state.toolName}'..."
                                 is GenerationState.Stopping -> "Stopping inference..."
                                 is GenerationState.Failed -> "Failed: ${state.error}"
+                                is GenerationState.AwaitingConfirmation -> "Approval needed: ${state.toolName}"
                                 else -> "Processing"
                             }
                             Text(
@@ -258,6 +261,26 @@ fun ChatScreen(
                 }
             }
 
+            // Active objective / plan and verification status
+            if (uiState.activePlan != null || uiState.lastOutcome != null) {
+                AgentStatusStrip(
+                    plan = uiState.activePlan,
+                    outcome = uiState.lastOutcome,
+                    contextStats = uiState.contextStats
+                )
+            }
+
+            // Explicit permission boundary for sensitive tool calls
+            val pending = uiState.pendingConfirmation
+            if (pending != null) {
+                ToolApprovalCard(
+                    toolName = pending.toolName,
+                    arguments = pending.arguments,
+                    onApprove = { viewModel.confirmPendingTool() },
+                    onDeny = { viewModel.denyPendingTool() }
+                )
+            }
+
             // Message List
             LazyColumn(
                 state = listState,
@@ -269,7 +292,7 @@ fun ChatScreen(
             ) {
                 if (uiState.messages.isEmpty()) {
                     item {
-                        val isLoaded = uiState.runtimeInfo?.isModelLoaded == true
+                        val isLoaded = uiState.inferenceReady
                         EmptyConversationPlaceholder(
                             activeModelName = if (isLoaded) uiState.activeModel?.name ?: "Snapdragon 8 Gen 2 Model" else null,
                             onChipClick = { prompt ->
@@ -296,7 +319,7 @@ fun ChatScreen(
                 }
             }
 
-            val isModelLoaded = uiState.runtimeInfo?.isModelLoaded == true
+            val isModelLoaded = uiState.inferenceReady
             // Composer Area
             ChatComposer(
                 text = uiState.draftInput,
@@ -458,10 +481,10 @@ fun MessageCard(
                             modifier = Modifier.size(14.dp)
                         )
                         Text(
-                            text = "Tool Executed: ${message.result.toolName}",
+                            text = "${if (message.result.isSuccess) "Tool Verified" else "Tool Failed"}: ${message.result.toolName}",
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
-                            color = AngiTertiary
+                            color = if (message.result.isSuccess) AngiSuccess else MaterialTheme.colorScheme.error
                         )
                     }
                     Spacer(modifier = Modifier.height(4.dp))
@@ -472,6 +495,101 @@ fun MessageCard(
                         color = AngiTextSecondary,
                         lineHeight = 16.sp
                     )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun AgentStatusStrip(
+    plan: com.example.angi.domain.agent.ObjectivePlan?,
+    outcome: com.example.angi.domain.agent.TaskOutcome?,
+    contextStats: com.example.angi.domain.agent.ContextStats?
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 4.dp),
+        shape = RoundedCornerShape(8.dp),
+        color = AngiDarkSurfaceVariant
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
+            if (plan != null) {
+                Text(
+                    text = "Objective: ${plan.objective.take(120)}",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = AngiPrimary,
+                    maxLines = 1
+                )
+                val current = plan.steps.firstOrNull { it.status == com.example.angi.domain.agent.StepStatus.IN_PROGRESS }
+                Text(
+                    text = "Plan ${plan.completedSteps}/${plan.totalSteps} · ${current?.title ?: plan.status.name}" +
+                        (contextStats?.let { " · ~${it.estimatedTokens} tok" } ?: ""),
+                    fontSize = 10.sp,
+                    color = AngiTextSecondary,
+                    maxLines = 1
+                )
+            }
+            if (outcome != null) {
+                Text(
+                    text = outcome.formatForUi(),
+                    fontSize = 10.sp,
+                    color = if (outcome.isVerified) AngiSuccess else MaterialTheme.colorScheme.error,
+                    maxLines = 3
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun ToolApprovalCard(
+    toolName: String,
+    arguments: Map<String, Any?>,
+    onApprove: () -> Unit,
+    onDeny: () -> Unit
+) {
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 4.dp),
+        shape = RoundedCornerShape(8.dp),
+        colors = CardDefaults.cardColors(containerColor = AngiDarkSurfaceVariant),
+        border = androidx.compose.foundation.BorderStroke(1.dp, AngiSecondary.copy(alpha = 0.6f))
+    ) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            Text(
+                text = "Permission required: $toolName",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                color = AngiSecondary
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = arguments.entries.joinToString("\n") { (k, v) -> "$k: ${v.toString().take(120)}" }
+                    .ifBlank { "No arguments" },
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+                color = AngiTextSecondary,
+                maxLines = 4
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = onApprove,
+                    modifier = Modifier.testTag("approve_tool_button")
+                ) {
+                    Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(14.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Approve", fontSize = 12.sp)
+                }
+                OutlinedButton(
+                    onClick = onDeny,
+                    modifier = Modifier.testTag("deny_tool_button")
+                ) {
+                    Text("Deny", fontSize = 12.sp)
                 }
             }
         }

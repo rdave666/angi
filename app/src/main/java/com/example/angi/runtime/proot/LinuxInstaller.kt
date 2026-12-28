@@ -43,11 +43,23 @@ class LinuxInstaller(
     private val paths: LinuxPaths,
     private val httpClient: OkHttpClient = OkHttpClient(),
     private val extractor: SecureArchiveExtractor = SecureArchiveExtractor(),
-    private val urlProvider: () -> List<String> = { DebianDistroSpec.rootfsUrls() },
+    private val urlProvider: (() -> List<String>)? = null,
     private val fileDownloader: ((url: String, target: File, onProgress: (Float, Long, Long?) -> Unit) -> Pair<Long, String>)? = null,
     private val archiveExtractor: ((archive: File, targetDir: File) -> Unit)? = null,
-    private val commandExecutor: ((launcher: ProotLauncher, command: String, timeoutSeconds: Long) -> ProotResult)? = null
+    private val commandExecutor: ((launcher: ProotLauncher, command: String, timeoutSeconds: Long) -> ProotResult)? = null,
+    private val distroId: LinuxDistroId = LinuxDistroId.DEBIAN_BOOKWORM
 ) {
+    private val distro: LinuxDistroDefinition get() = LinuxDistroCatalog.forId(distroId)
+
+    private fun resolveImageUrls(): List<String> {
+        if (urlProvider != null) return urlProvider.invoke()
+        return if (distroId == LinuxDistroId.KALI_ROLLING) {
+            KaliDistroSpec.rootfsUrls()
+        } else {
+            DebianDistroSpec.rootfsUrls()
+        }
+    }
+
     suspend fun installDebian(onStep: (InstallStep) -> Unit): Result<InstallResult> =
         withContext(Dispatchers.IO) {
             // Serialise the entire filesystem transaction, not only apt. A second Install
@@ -57,12 +69,12 @@ class LinuxInstaller(
                     paths.ensureLayout()
                     val proot = File(paths.prootPath)
                     check(proot.exists()) {
-                        "PRoot binary missing: ${paths.prootPath}. Existing Debian files were not touched."
+                        "PRoot binary missing: ${paths.prootPath}. Existing Linux files were not touched."
                     }
                     paths.copyLibtalloc()
 
                     // Idempotent: normal app upgrades/restarts, refreshes or duplicate taps
-                    // must NEVER reinstall or delete Debian and its user-owned /root.
+                    // must NEVER reinstall or delete the installed Linux rootfs and user-owned /root.
                     if (paths.isInstalled()) {
                         onStep(InstallStep.Complete)
                         return@runCatching InstallResult(0L, "", "")
@@ -70,7 +82,7 @@ class LinuxInstaller(
                     // Previous builds may have left an unmarked, partially installed rootfs.
                     // Do not destroy it: preserve keys, agent config and packages for repair.
                     check(!paths.hasRootfsData()) {
-                        "An existing Debian filesystem was detected without a valid install marker. " +
+                        "An existing ${distro.displayName} filesystem was detected without a valid install marker. " +
                             "It has been preserved. Do not reinstall or clear ANGI data; inspect Diagnostics."
                     }
 
@@ -83,11 +95,11 @@ class LinuxInstaller(
                     check(staging.mkdirs()) { "Cannot create install staging area" }
                     try {
                         onStep(InstallStep.ResolveImage)
-                        val urls = urlProvider()
-                        check(urls.isNotEmpty()) { "No download URLs available for Debian" }
+                        val urls = resolveImageUrls()
+                        check(urls.isNotEmpty()) { "No download URLs available for ${distro.displayName}" }
                         val downloadUrl = urls.first()
 
-                        val archive = File(paths.root, DebianDistroSpec.ARCHIVE_NAME)
+                        val archive = File(paths.root, distro.archiveName)
                         val (archiveSize, computedSha256) = try {
                             onStep(InstallStep.Download(0f, 0L, null))
                             val stats = downloadFile(downloadUrl, archive) { fraction, downloaded, total ->
@@ -107,7 +119,7 @@ class LinuxInstaller(
 
                         currentCoroutineContext().ensureActive()
                         onStep(InstallStep.Configure)
-                        DebianDistroSpec.configure(staging)
+                        LinuxDistroConfigurator.configure(staging, distro)
                         paths.ensureMountPoints(staging)
 
                         val launcher = ProotLauncher(
@@ -116,8 +128,8 @@ class LinuxInstaller(
                             rootfsPath = staging.absolutePath,
                             tmpPath = paths.tmpDir.absolutePath,
                             binds = listOf(paths.workspaceDir.absolutePath to "/workspace"),
-                            extraArgs = DebianDistroSpec.prootArgs,
-                            env = DebianDistroSpec.env
+                            extraArgs = if (distroId == LinuxDistroId.KALI_ROLLING) KaliDistroSpec.prootArgs else DebianDistroSpec.prootArgs,
+                            env = if (distroId == LinuxDistroId.KALI_ROLLING) KaliDistroSpec.env else DebianDistroSpec.env
                         )
                         currentCoroutineContext().ensureActive()
                         onStep(InstallStep.ProotTest)
@@ -154,7 +166,7 @@ class LinuxInstaller(
                         }
                         // A crash after the rename but before this marker write is recoverable
                         // via LinuxPaths.hasRecoverableRootfs(), not grounds for deletion.
-                        paths.writeMarker(DebianDistroSpec.ID)
+                        paths.writeMarker(distro.markerId)
                         onStep(InstallStep.Complete)
                         InstallResult(
                             archiveSizeBytes = archiveSize,
@@ -216,7 +228,7 @@ class LinuxInstaller(
     }
 
     private fun installBasePackages(launcher: ProotLauncher, onStep: (InstallStep) -> Unit) {
-        val packages = DebianDistroSpec.basePackages
+        val packages = distro.basePackages
         onStep(InstallStep.Packages(packages))
         val cmd = "apt-get install -y --no-install-recommends " + packages.joinToString(" ")
         val result = executeCommand(launcher, cmd, timeoutSeconds = PACKAGE_TIMEOUT_SECONDS)

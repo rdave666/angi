@@ -107,8 +107,8 @@ fun DiagnosticsScreen(
     if (confirmDeleteDebian) {
         AlertDialog(
             onDismissRequest = { confirmDeleteDebian = false },
-            title = { Text("Delete Debian installation?") },
-            text = { Text("This permanently removes the Debian rootfs, installed packages, /root, agent credentials and settings. Your separate /workspace is preserved. This cannot be undone.") },
+            title = { Text("Delete Linux installation?") },
+            text = { Text("This permanently removes the installed rootfs, installed packages, /root, agent credentials and settings. Your separate /workspace is preserved. This cannot be undone.") },
             confirmButton = {
                 TextButton(onClick = {
                     confirmDeleteDebian = false
@@ -329,7 +329,11 @@ fun DiagnosticsScreen(
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(
-                                    text = if (status == LinuxEnvironmentStatus.FAILED) "Retry setup" else "Install Debian",
+                                    text = if (status == LinuxEnvironmentStatus.FAILED) {
+                                        "Retry setup"
+                                    } else {
+                                        "Install ${def?.distribution ?: "Linux"}"
+                                    },
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.SemiBold
                                 )

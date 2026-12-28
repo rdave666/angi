@@ -110,6 +110,7 @@ fun SettingsScreen(
         ) {
             item { PhoneBridgeSettings() }
             item { ExternalModelSettingsCard(viewModel, settings) }
+            item { AgentCapabilitiesSettings(viewModel, settings) }
 
             // Compute Unit Selection
             item {

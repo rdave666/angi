@@ -26,7 +26,7 @@ class LinuxExecTool(
 
     override val definition: ToolDefinition = ToolDefinition(
         name = "linux_exec",
-        description = "Execute arbitrary Linux shell commands (bash, apt, git, curl, python, node, etc.) in Debian ARM64 via PRoot. State (current directory, env vars) persists across calls within the same conversation unless fresh=true. For long-running tasks, set background=true.",
+        description = "Execute arbitrary Linux shell commands (bash, apt, git, curl, python, node, etc.) in the installed rootless Linux userspace via PRoot. State (current directory, env vars) persists across calls within the same conversation unless fresh=true. For long-running tasks, set background=true.",
         parameters = mapOf(
             "command" to ToolParameter("string", "The shell command line to execute (e.g. 'uname -a', 'apt install -y jq', 'python3 script.py')"),
             "workingDir" to ToolParameter("string", "Optional working directory to run command in (defaults to /root or last persistent directory)"),
@@ -58,7 +58,7 @@ class LinuxExecTool(
                 callId = "linux_exec",
                 toolName = definition.name,
                 isSuccess = false,
-                output = "Linux userspace (Debian ARM64) is not installed yet. Please install it via Diagnostics / Linux Environment.",
+                output = "Linux userspace (${sandboxManager.activeDistro.displayName} ARM64) is not installed yet. Please install it via Diagnostics / Linux Environment.",
                 error = "ROOTFS_NOT_INSTALLED"
             )
         }

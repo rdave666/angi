@@ -4,6 +4,10 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.AngiApp
 import com.example.angi.data.db.ConversationRepository
+import com.example.angi.domain.agent.ContextStats
+import com.example.angi.domain.agent.ObjectivePlan
+import com.example.angi.domain.agent.PendingToolConfirmation
+import com.example.angi.domain.agent.TaskOutcome
 import com.example.angi.domain.conversation.Conversation
 import com.example.angi.domain.conversation.GenerationState
 import com.example.angi.domain.conversation.Message
@@ -23,7 +27,12 @@ data class ChatUiState(
     val generationState: GenerationState = GenerationState.Idle,
     val activeModel: ModelDescriptor? = null,
     val runtimeInfo: RuntimeInfo? = null,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val activePlan: ObjectivePlan? = null,
+    val lastOutcome: TaskOutcome? = null,
+    val contextStats: ContextStats? = null,
+    val pendingConfirmation: PendingToolConfirmation? = null,
+    val inferenceReady: Boolean = false
 )
 
 class ChatViewModel : ViewModel() {
@@ -32,7 +41,18 @@ class ChatViewModel : ViewModel() {
     private val modelRepo = AngiApp.instance.modelRepository
     private val convService = AngiApp.instance.conversationService
     private val inferenceEngine = AngiApp.instance.inferenceEngine
+    private val externalInferenceEngine = AngiApp.instance.externalInferenceEngine
+    private val settingsRepository = AngiApp.instance.settingsRepository
     private val shareTool = AngiApp.instance.toolRegistry.getTool("share_text")
+
+    private fun isInferenceReady(): Boolean {
+        val settings = settingsRepository.settings.value
+        return if (settings.inferenceSource == com.example.angi.data.settings.InferenceSource.EXTERNAL) {
+            externalInferenceEngine.runtimeInfo().isModelLoaded
+        } else {
+            inferenceEngine.runtimeInfo().isModelLoaded
+        }
+    }
 
     private val _uiState = MutableStateFlow(ChatUiState())
     val uiState: StateFlow<ChatUiState> = _uiState.asStateFlow()
@@ -48,7 +68,8 @@ class ChatViewModel : ViewModel() {
             _uiState.value = _uiState.value.copy(
                 conversation = conv,
                 activeModel = activeM,
-                runtimeInfo = inferenceEngine.runtimeInfo()
+                runtimeInfo = inferenceEngine.runtimeInfo(),
+                inferenceReady = isInferenceReady()
             )
 
             // Listen to messages
@@ -58,10 +79,30 @@ class ChatViewModel : ViewModel() {
                 }
             }
 
-            // Listen to generation state
+            // Listen to generation and autonomous agent state
             launch {
                 convService.generationState.collect { genState ->
                     _uiState.value = _uiState.value.copy(generationState = genState)
+                }
+            }
+            launch {
+                convService.activePlan.collect { plan ->
+                    _uiState.value = _uiState.value.copy(activePlan = plan)
+                }
+            }
+            launch {
+                convService.lastOutcome.collect { outcome ->
+                    _uiState.value = _uiState.value.copy(lastOutcome = outcome)
+                }
+            }
+            launch {
+                convService.contextStats.collect { stats ->
+                    _uiState.value = _uiState.value.copy(contextStats = stats)
+                }
+            }
+            launch {
+                convService.pendingConfirmation.collect { pending ->
+                    _uiState.value = _uiState.value.copy(pendingConfirmation = pending)
                 }
             }
         }
@@ -88,6 +129,14 @@ class ChatViewModel : ViewModel() {
         convService.stopGeneration()
     }
 
+    fun confirmPendingTool() {
+        convService.confirmPendingTool()
+    }
+
+    fun denyPendingTool() {
+        convService.denyPendingTool()
+    }
+
     fun shareMessage(text: String) {
         viewModelScope.launch {
             shareTool?.execute(mapOf("text" to text, "title" to "Share from ANGI"))
@@ -107,7 +156,8 @@ class ChatViewModel : ViewModel() {
             val active = modelRepo.getActiveModel()
             _uiState.value = _uiState.value.copy(
                 activeModel = active,
-                runtimeInfo = inferenceEngine.runtimeInfo()
+                runtimeInfo = inferenceEngine.runtimeInfo(),
+                inferenceReady = isInferenceReady()
             )
         }
     }
@@ -131,6 +181,7 @@ class ChatViewModel : ViewModel() {
                     errorMessage = "Failed to unload model: ${result.exceptionOrNull()?.message}"
                 )
             }
+            _uiState.value = _uiState.value.copy(inferenceReady = isInferenceReady())
         }
     }
 }

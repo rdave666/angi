@@ -149,10 +149,17 @@ interface CapabilityPolicy {
 class ToolRegistry {
     private val tools = mutableMapOf<String, AngiTool>()
 
+    @Synchronized
     fun register(tool: AngiTool) {
         tools[tool.definition.name] = tool
     }
 
+    @Synchronized
+    fun unregister(name: String) {
+        tools.remove(name)
+    }
+
+    @Synchronized
     fun getTool(name: String): AngiTool? = tools[name]
 
     fun getAllDefinitions(): List<ToolDefinition> = tools.values.map { it.definition }

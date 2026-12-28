@@ -9,6 +9,9 @@ import com.example.angi.api.OpenAiApiService
 import com.example.angi.data.settings.AngiSettings
 import com.example.angi.data.settings.InferenceSource
 import com.example.angi.domain.inference.RuntimeInfo
+import com.example.angi.domain.memory.MemoryEntry
+import com.example.angi.runtime.proot.KaliAuthorizationPolicy
+import com.example.angi.runtime.proot.LinuxDistroId
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -29,6 +32,8 @@ class SettingsViewModel : ViewModel() {
     private val settingsRepo = AngiApp.instance.settingsRepository
     private val inferenceEngine = AngiApp.instance.inferenceEngine
     private val externalInferenceEngine = AngiApp.instance.externalInferenceEngine
+    private val memoryService = AngiApp.instance.memoryService
+    private val linuxSandboxManager = AngiApp.instance.linuxSandboxManager
 
     val settings: StateFlow<AngiSettings> = settingsRepo.settings
     val apiServerState: StateFlow<ApiServerState> = OpenAiApiService.serverState
@@ -38,6 +43,39 @@ class SettingsViewModel : ViewModel() {
 
     private val _externalProviderState = MutableStateFlow(ExternalProviderState())
     val externalProviderState: StateFlow<ExternalProviderState> = _externalProviderState.asStateFlow()
+
+    private val _memories = MutableStateFlow<List<MemoryEntry>>(emptyList())
+    val memories: StateFlow<List<MemoryEntry>> = _memories.asStateFlow()
+
+    private val _agentActionMessage = MutableStateFlow<String?>(null)
+    val agentActionMessage: StateFlow<String?> = _agentActionMessage.asStateFlow()
+
+    private val _isKaliToolkitInstalling = MutableStateFlow(false)
+    val isKaliToolkitInstalling: StateFlow<Boolean> = _isKaliToolkitInstalling.asStateFlow()
+
+    private val _customToolsRevision = MutableStateFlow(0)
+    val customToolsRevision: StateFlow<Int> = _customToolsRevision.asStateFlow()
+
+    fun customTools() = AngiApp.instance.customToolRepository.load()
+
+    fun importCustomTools(manifestJson: String) {
+        AngiApp.instance.customToolRepository.importManifest(manifestJson)
+            .onSuccess { specs ->
+                AngiApp.instance.dynamicToolProvider.syncInto(AngiApp.instance.toolRegistry)
+                _customToolsRevision.value++
+                _agentActionMessage.value = "Imported ${specs.size} custom tool(s)."
+            }
+            .onFailure {
+                _agentActionMessage.value = "Custom tool manifest rejected: ${it.message}"
+            }
+    }
+
+    fun deleteCustomTool(name: String) {
+        AngiApp.instance.customToolRepository.delete(name)
+        AngiApp.instance.dynamicToolProvider.syncInto(AngiApp.instance.toolRegistry)
+        _customToolsRevision.value++
+        _agentActionMessage.value = "Removed custom tool '$name'."
+    }
 
     init {
         viewModelScope.launch {
@@ -50,6 +88,100 @@ class SettingsViewModel : ViewModel() {
         val initial = settings.value
         if (initial.externalApiBaseUrl.isNotBlank() && initial.externalApiKey.isNotBlank()) {
             refreshExternalModels()
+        }
+        refreshMemories()
+        linuxSandboxManager.authorizeKaliToolkit(settingsRepo.kaliAuthorization())
+    }
+
+    fun refreshMemories() {
+        viewModelScope.launch {
+            runCatching { _memories.value = memoryService.getAllMemories() }
+        }
+    }
+
+    fun addMemory(content: String) {
+        val trimmed = content.trim()
+        if (trimmed.isBlank()) return
+        viewModelScope.launch {
+            runCatching {
+                memoryService.addLesson(trimmed)
+                refreshMemories()
+            }.onFailure { _agentActionMessage.value = "Could not save memory: ${it.message}" }
+        }
+    }
+
+    fun deleteMemory(id: String) {
+        viewModelScope.launch {
+            runCatching {
+                memoryService.deleteMemory(id)
+                refreshMemories()
+            }
+        }
+    }
+
+    fun clearMemories() {
+        viewModelScope.launch {
+            runCatching {
+                memoryService.clearAll()
+                refreshMemories()
+            }
+        }
+    }
+
+    fun selectLinuxDistro(distro: LinuxDistroId) {
+        runCatching {
+            linuxSandboxManager.selectDistro(distro)
+            settingsRepo.updateSettings(settings.value.copy(linuxDistro = distro))
+            _agentActionMessage.value = "Selected ${distro.name}. Install from Diagnostics to activate."
+        }.onFailure {
+            _agentActionMessage.value = it.message
+        }
+    }
+
+    fun grantKaliAuthorization(scope: String) {
+        if (scope.isBlank()) {
+            _agentActionMessage.value = "Enter the authorised target/scope before enabling Kali security tools."
+            return
+        }
+        val current = settings.value
+        settingsRepo.updateSettings(
+            current.copy(
+                kaliAuthorizationScope = scope.trim(),
+                kaliAuthorizationGrantedAt = System.currentTimeMillis(),
+                kaliAuthorizationAcknowledged = true
+            )
+        )
+        linuxSandboxManager.authorizeKaliToolkit(settingsRepo.kaliAuthorization())
+        _agentActionMessage.value = "Authorised Kali toolkit consent recorded for: ${scope.trim()}."
+    }
+
+    fun revokeKaliAuthorization() {
+        val current = settings.value
+        settingsRepo.updateSettings(
+            current.copy(
+                kaliAuthorizationScope = "",
+                kaliAuthorizationGrantedAt = 0L,
+                kaliAuthorizationAcknowledged = false
+            )
+        )
+        linuxSandboxManager.authorizeKaliToolkit(null)
+        _agentActionMessage.value = "Kali toolkit authorization revoked."
+    }
+
+    fun installKaliToolkit() {
+        if (_isKaliToolkitInstalling.value) return
+        viewModelScope.launch {
+            _isKaliToolkitInstalling.value = true
+            _agentActionMessage.value = KaliAuthorizationPolicy.POLICY_TEXT
+            val result = linuxSandboxManager.installKaliToolkit { progress ->
+                _agentActionMessage.value = progress
+            }
+            _isKaliToolkitInstalling.value = false
+            result.onSuccess {
+                _agentActionMessage.value = "Authorised Kali toolkit installed: ${it.joinToString(", ")}"
+            }.onFailure {
+                _agentActionMessage.value = "Kali toolkit installation failed: ${it.message}"
+            }
         }
     }
 

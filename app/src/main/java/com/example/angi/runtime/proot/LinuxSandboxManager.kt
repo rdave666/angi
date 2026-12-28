@@ -27,7 +27,7 @@ import java.util.concurrent.ConcurrentHashMap
 class LinuxSandboxManager(
     context: Context,
     val paths: LinuxPaths = LinuxPaths(context),
-    val installer: LinuxInstaller = LinuxInstaller(paths)
+    var installer: LinuxInstaller = LinuxInstaller(paths)
 ) : LinuxEnvironmentManager {
 
     private val _installStep = MutableStateFlow<InstallStep?>(null)
@@ -36,9 +36,64 @@ class LinuxSandboxManager(
     private val _environmentsFlow = MutableStateFlow<List<LinuxEnvironment>>(emptyList())
     private val conversationShells = ConcurrentHashMap<String, PersistentSandboxShell>()
 
+    @Volatile
+    private var requestedDistroId: LinuxDistroId = readMarkerDistro() ?: LinuxDistroId.DEBIAN_BOOKWORM
+
+    @Volatile
+    private var kaliAuthorization: KaliAuthorization? = null
+
+    /** Distribution currently installed, or the one selected for the next installation. */
+    val activeDistro: LinuxDistroDefinition
+        get() = readMarkerDistro()?.let { LinuxDistroCatalog.forId(it) }
+            ?: LinuxDistroCatalog.forId(requestedDistroId)
+
+    private val activeEnvironmentDefinition: com.example.angi.domain.environment.LinuxEnvironmentDefinition
+        get() = when (activeDistro.id) {
+            LinuxDistroId.KALI_ROLLING -> PinnedLinuxEnvironments.KALI_ROLLING_ARM64
+            LinuxDistroId.DEBIAN_BOOKWORM -> PinnedLinuxEnvironments.DEBIAN_12_ARM64
+        }
+
     init {
         paths.ensureLayout()
         refreshEnvironments()
+    }
+
+    fun readMarkerDistro(): LinuxDistroId? {
+        val marker = paths.markerFile
+        if (!marker.isFile) return null
+        val distroId = runCatching {
+            marker.useLines { lines -> lines.firstOrNull { it.startsWith("DISTRO=") }?.substringAfter("=")?.trim() }
+        }.getOrNull() ?: return null
+        return runCatching { LinuxDistroCatalog.fromMarker(distroId).id }.getOrNull()
+    }
+
+    /** Selects the distribution for the single canonical PRoot sandbox. */
+    fun selectDistro(id: LinuxDistroId) {
+        if (paths.isInstalled()) {
+            val installed = readMarkerDistro()
+            check(installed == id) {
+                "A ${activeDistro.displayName} rootfs is already installed. Delete it in Diagnostics before switching distributions."
+            }
+        }
+        requestedDistroId = id
+        installer = LinuxInstaller(paths, distroId = id)
+        refreshEnvironments()
+    }
+
+    fun authorizeKaliToolkit(auth: KaliAuthorization?) {
+        kaliAuthorization = auth
+    }
+
+    fun currentKaliAuthorization(): KaliAuthorization? = kaliAuthorization
+
+    suspend fun installKaliToolkit(onProgress: (String) -> Unit = {}): Result<List<String>> {
+        val toolkitInstaller = KaliToolkitInstaller(
+            commandExecutor = { command, timeoutSeconds ->
+                defaultLauncher.execute(command, timeoutSeconds = timeoutSeconds)
+            },
+            authorizationProvider = { kaliAuthorization }
+        )
+        return toolkitInstaller.installToolkit(onProgress)
     }
 
     val defaultLauncher: ProotLauncher
@@ -48,8 +103,8 @@ class LinuxSandboxManager(
             rootfsPath = paths.rootfsDir.absolutePath,
             tmpPath = paths.tmpDir.absolutePath,
             binds = listOf(paths.workspaceDir.absolutePath to "/workspace"),
-            extraArgs = DebianDistroSpec.prootArgs,
-            env = DebianDistroSpec.env
+            extraArgs = if (activeDistro.id == LinuxDistroId.KALI_ROLLING) KaliDistroSpec.prootArgs else DebianDistroSpec.prootArgs,
+            env = if (activeDistro.id == LinuxDistroId.KALI_ROLLING) KaliDistroSpec.env else DebianDistroSpec.env
         )
 
     val processManager: LinuxProcessManager by lazy {
@@ -67,7 +122,7 @@ class LinuxSandboxManager(
     private fun getMetadataFile(): File = File(paths.root, "metadata.json")
 
     fun refreshEnvironments() {
-        val def = PinnedLinuxEnvironments.DEBIAN_12_ARM64
+        val def = activeEnvironmentDefinition
         val installed = paths.isInstalled()
         val metaFile = getMetadataFile()
         val meta = if (metaFile.exists()) readMetadata(metaFile, def) else null
@@ -88,7 +143,7 @@ class LinuxSandboxManager(
     }
 
     private fun updateStatus(status: LinuxEnvironmentStatus, lastError: String? = null) {
-        val def = PinnedLinuxEnvironments.DEBIAN_12_ARM64
+        val def = activeEnvironmentDefinition
         val metaFile = getMetadataFile()
         val currentMeta = if (metaFile.exists()) readMetadata(metaFile, def) else null
         val meta = (currentMeta ?: LinuxEnvironmentMetadata(
@@ -126,11 +181,11 @@ class LinuxSandboxManager(
             val actualChecksum = installDetails?.sha256 ?: "NOT VERIFIED"
             val archiveSize = installDetails?.archiveSizeBytes ?: 0L
             val meta = LinuxEnvironmentMetadata(
-                environmentId = PinnedLinuxEnvironments.DEBIAN_12_ARM64.id,
-                distribution = DebianDistroSpec.DISPLAY_NAME,
-                version = "12 (Bookworm)",
+                environmentId = activeEnvironmentDefinition.id,
+                distribution = activeDistro.displayName,
+                version = activeDistro.version,
                 architecture = DebianDistroSpec.arch(),
-                sourceUrl = installDetails?.downloadUrl ?: PinnedLinuxEnvironments.DEBIAN_12_ARM64.sourceUrl,
+                sourceUrl = installDetails?.downloadUrl ?: activeEnvironmentDefinition.sourceUrl,
                 expectedSha256 = "NOT VERIFIED",
                 actualSha256 = actualChecksum,
                 archiveSizeBytes = archiveSize,

@@ -9,9 +9,11 @@ import com.example.angi.data.models.LocalModelRepository
 import com.example.angi.data.models.ModelRepository
 import com.example.angi.data.saf.DefaultAndroidSharedResourceRegistry
 import com.example.angi.data.settings.SettingsRepository
+import com.example.angi.domain.context.ContextManager
 import com.example.angi.domain.conversation.ConversationService
 import com.example.angi.domain.environment.LinuxEnvironmentManager
 import com.example.angi.domain.inference.InferenceEngine
+import com.example.angi.domain.memory.MemoryService
 import com.example.angi.domain.saf.AndroidSharedResourceRegistry
 import com.example.angi.domain.tools.ToolExecutor
 import com.example.angi.domain.tools.ToolRegistry
@@ -20,7 +22,19 @@ import com.example.angi.runtime.openai.OpenAiCompatibleInferenceEngine
 import com.example.angi.runtime.proot.LinuxSandboxManager
 import com.example.angi.tools.android.AndroidListDirectoryTool
 import com.example.angi.tools.android.AndroidReadFileTool
+import com.example.angi.tools.android.BatteryStatusTool
+import com.example.angi.tools.android.ClipboardReadTool
+import com.example.angi.tools.android.ClipboardWriteTool
+import com.example.angi.tools.android.ConnectivityStatusTool
+import com.example.angi.tools.android.LaunchAppTool
+import com.example.angi.tools.android.ListInstalledAppsTool
+import com.example.angi.tools.android.OpenSettingsTool
+import com.example.angi.tools.android.PostNotificationTool
+import com.example.angi.tools.android.SpeakTextTool
+import com.example.angi.tools.android.ToastTool
 import com.example.angi.tools.android.AndroidWriteFileTool
+import com.example.angi.tools.extensible.CustomToolRepository
+import com.example.angi.tools.extensible.DynamicToolProvider
 import com.example.angi.tools.impl.DeviceInfoTool
 import com.example.angi.tools.impl.OpenUrlTool
 import com.example.angi.tools.impl.ShareTextTool
@@ -62,6 +76,12 @@ class AngiApp : Application() {
     lateinit var toolRegistry: ToolRegistry
         private set
 
+    lateinit var customToolRepository: CustomToolRepository
+        private set
+
+    lateinit var dynamicToolProvider: DynamicToolProvider
+        private set
+
     lateinit var toolExecutor: ToolExecutor
         private set
 
@@ -69,6 +89,12 @@ class AngiApp : Application() {
         private set
 
     lateinit var externalInferenceEngine: OpenAiCompatibleInferenceEngine
+        private set
+
+    lateinit var memoryService: MemoryService
+        private set
+
+    lateinit var contextManager: ContextManager
         private set
 
     lateinit var conversationService: ConversationService
@@ -86,14 +112,22 @@ class AngiApp : Application() {
             applicationContext,
             AngiDatabase::class.java,
             "angi_local.db"
-        ).fallbackToDestructiveMigration().build()
+        ).addMigrations(AngiDatabase.MIGRATION_1_2)
+            .fallbackToDestructiveMigration()
+            .build()
 
         conversationRepository = RoomConversationRepository(database.conversationDao())
         modelRepository = LocalModelRepository(applicationContext, database.modelDao())
         settingsRepository = SettingsRepository(applicationContext)
+        memoryService = MemoryService(database.memoryDao())
+        contextManager = ContextManager()
 
-        // Checkpoint B & Linux Userspace Sandbox: Unified PRoot + Debian ARM64 manager
+        // Checkpoint B & Linux Userspace Sandbox: unified rootless PRoot manager (Debian or Kali)
         linuxSandboxManager = LinuxSandboxManager(applicationContext)
+        runCatching {
+            linuxSandboxManager.selectDistro(settingsRepository.settings.value.linuxDistro)
+            linuxSandboxManager.authorizeKaliToolkit(settingsRepository.kaliAuthorization())
+        }
         androidSharedResourceRegistry = DefaultAndroidSharedResourceRegistry(applicationContext)
 
         toolRegistry = ToolRegistry().apply {
@@ -119,7 +153,47 @@ class AngiApp : Application() {
             register(AndroidReadFileTool(applicationContext, androidSharedResourceRegistry))
             register(AndroidWriteFileTool(applicationContext, androidSharedResourceRegistry))
             register(AndroidListDirectoryTool(applicationContext, androidSharedResourceRegistry))
+
+            // Real Android system interaction tools (permission-gated)
+            register(BatteryStatusTool(applicationContext))
+            register(ConnectivityStatusTool(applicationContext))
+            register(ClipboardWriteTool(applicationContext))
+            register(ClipboardReadTool(applicationContext))
+            register(PostNotificationTool(applicationContext))
+            register(OpenSettingsTool(applicationContext))
+            register(LaunchAppTool(applicationContext))
+            register(ListInstalledAppsTool(applicationContext))
+            register(SpeakTextTool(applicationContext))
+            register(ToastTool(applicationContext))
         }
+
+        // Extensible user-defined tools backed by the canonical PRoot shell
+        customToolRepository = CustomToolRepository(File(filesDir, "custom_tools.json"))
+        dynamicToolProvider = DynamicToolProvider(
+            repository = customToolRepository,
+            shellBridge = { command, context ->
+                val runResult = linuxSandboxManager.shellFor(context.conversationId).run(command)
+                val success = runResult["success"] as? Boolean ?: false
+                val stdout = runResult["stdout"]?.toString().orEmpty()
+                val stderr = runResult["stderr"]?.toString().orEmpty()
+                val exitCode = runResult["exit_code"] as? Int ?: 0
+                com.example.angi.domain.tools.ToolResult(
+                    callId = "custom_shell",
+                    toolName = "custom_shell",
+                    isSuccess = success,
+                    output = buildString {
+                        append(stdout)
+                        if (stderr.isNotEmpty()) {
+                            if (isNotEmpty()) append('\n')
+                            append("[stderr]\n").append(stderr)
+                        }
+                        if (isEmpty()) append("(Exit code $exitCode)")
+                    },
+                    error = if (!success) "Exit code $exitCode" else null
+                )
+            }
+        )
+        dynamicToolProvider.syncInto(toolRegistry)
 
         toolExecutor = ToolExecutor(toolRegistry, settingsRepository)
         inferenceEngine = GenieXInferenceEngine(applicationContext)
@@ -132,7 +206,9 @@ class AngiApp : Application() {
             inferenceEngine = inferenceEngine,
             externalInferenceEngine = externalInferenceEngine,
             toolRegistry = toolRegistry,
-            toolExecutor = toolExecutor
+            toolExecutor = toolExecutor,
+            memoryService = memoryService,
+            contextManager = contextManager
         )
 
         CoroutineScope(Dispatchers.IO).launch {

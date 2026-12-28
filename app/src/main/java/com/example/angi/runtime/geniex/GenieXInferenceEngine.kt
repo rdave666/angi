@@ -175,6 +175,7 @@ class GenieXInferenceEngine(
         runtimeState = com.example.angi.domain.inference.RuntimeState.GENERATION_ACTIVE
         val startTime = System.currentTimeMillis()
         var tokenCount = 0
+        var toolCallEmitted = false
         val fullText = StringBuilder()
 
         try {
@@ -215,8 +216,11 @@ class GenieXInferenceEngine(
                         fullText.append(streamResult.text)
                         send(GenerationEvent.Token(streamResult.text))
 
-                        checkForToolCall(fullText.toString())?.let { call ->
-                            send(GenerationEvent.ToolRequest(call))
+                        if (!toolCallEmitted) {
+                            checkForToolCall(fullText.toString())?.let { call ->
+                                toolCallEmitted = true
+                                send(GenerationEvent.ToolRequest(call))
+                            }
                         }
                     }
                     is LlmStreamResult.Completed -> {

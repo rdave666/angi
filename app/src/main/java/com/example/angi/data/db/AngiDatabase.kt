@@ -8,6 +8,8 @@ import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.RoomDatabase
 import androidx.room.Update
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -65,11 +67,39 @@ interface ModelDao {
 }
 
 @Database(
-    entities = [ConversationEntity::class, MessageEntity::class, ModelEntity::class],
-    version = 1,
+    entities = [ConversationEntity::class, MessageEntity::class, ModelEntity::class, MemoryEntity::class],
+    version = 2,
     exportSchema = false
 )
 abstract class AngiDatabase : RoomDatabase() {
     abstract fun conversationDao(): ConversationDao
     abstract fun modelDao(): ModelDao
+    abstract fun memoryDao(): MemoryDao
+
+    companion object {
+        /** Preserves existing conversations, messages and models when adding the memories table. */
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `memories` (
+                        `id` TEXT NOT NULL,
+                        `key` TEXT NOT NULL,
+                        `content` TEXT NOT NULL,
+                        `kind` TEXT NOT NULL,
+                        `importance` INTEGER NOT NULL,
+                        `sourceConversationId` TEXT,
+                        `createdAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        `useCount` INTEGER NOT NULL,
+                        `lastUsedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_memories_key` ON `memories` (`key`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_memories_updatedAt` ON `memories` (`updatedAt`)")
+            }
+        }
+    }
 }

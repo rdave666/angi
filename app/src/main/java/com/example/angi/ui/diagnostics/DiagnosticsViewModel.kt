@@ -79,7 +79,7 @@ class DiagnosticsViewModel(
             linuxSandboxManager.installStep.collect { step ->
                 if (step != null) {
                     val stage = step::class.simpleName ?: "Unknown"
-                    val message = mapInstallStepToMessage(step)
+                    val message = mapInstallStepToMessage(step, distroName())
                     val progress = if (step is InstallStep.Download) step.fraction else null
                     val isRunning = step !is InstallStep.Complete
                     _uiState.value = _uiState.value.copy(
@@ -125,14 +125,19 @@ class DiagnosticsViewModel(
         }
     }
 
+    private fun distroName(): String = runCatching {
+        linuxSandboxManager.activeDistro.displayName
+    }.getOrDefault("Linux")
+
     fun installDebian(): Job {
         if (_uiState.value.installRunning) return Job().apply { complete() }
+        val name = distroName()
         return viewModelScope.launch {
             _uiState.value = _uiState.value.copy(
                 installRunning = true,
                 isEnvironmentActionRunning = true,
                 currentInstallStage = "ResolveImage",
-                currentInstallMessage = "Resolving Debian ARM64 image…",
+                currentInstallMessage = "Resolving $name ARM64 image…",
                 downloadProgress = null
             )
             val res = linuxSandboxManager.install()
@@ -151,9 +156,9 @@ class DiagnosticsViewModel(
                     installRunning = false,
                     isEnvironmentActionRunning = false,
                     currentInstallStage = "Complete",
-                    currentInstallMessage = "Debian ready.",
+                    currentInstallMessage = "$name ready.",
                     downloadProgress = null,
-                    environmentActionMessage = "Debian ready."
+                    environmentActionMessage = "$name ready."
                 )
             }
         }
@@ -221,20 +226,20 @@ class DiagnosticsViewModel(
     }
 
     companion object {
-        fun mapInstallStepToMessage(step: InstallStep): String {
+        fun mapInstallStepToMessage(step: InstallStep, distroName: String = "Linux"): String {
             return when (step) {
-                is InstallStep.ResolveImage -> "Resolving Debian ARM64 image…"
+                is InstallStep.ResolveImage -> "Resolving $distroName ARM64 image…"
                 is InstallStep.Download -> {
                     val pct = (step.fraction * 100).toInt()
                     "Downloading rootfs — $pct%"
                 }
-                is InstallStep.Extract -> "Extracting Debian filesystem…"
+                is InstallStep.Extract -> "Extracting $distroName filesystem…"
                 is InstallStep.Configure -> "Configuring DNS / dpkg…"
                 is InstallStep.ProotTest -> "Starting PRoot…"
                 is InstallStep.AptUpdate -> "Updating apt package index…"
                 is InstallStep.Packages -> "Installing base packages…"
                 is InstallStep.Finalize -> "Finalizing installation…"
-                is InstallStep.Complete -> "Debian ready."
+                is InstallStep.Complete -> "$distroName ready."
             }
         }
     }

@@ -5,6 +5,8 @@ import android.content.SharedPreferences
 import com.example.angi.domain.models.ComputeUnit
 import com.example.angi.domain.models.RuntimeType
 import com.example.angi.domain.tools.CapabilityPolicy
+import com.example.angi.runtime.proot.KaliAuthorization
+import com.example.angi.runtime.proot.LinuxDistroId
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -44,7 +46,17 @@ data class AngiSettings(
     val inferenceSource: InferenceSource = InferenceSource.LOCAL,
     val externalApiBaseUrl: String = "",
     val externalApiKey: String = "",
-    val externalModelId: String = ""
+    val externalModelId: String = "",
+    // Autonomous memory, context and extensible tools
+    val isMemoryEnabled: Boolean = true,
+    val contextTokenBudget: Int = 2048,
+    val isAndroidSystemToolsEnabled: Boolean = true,
+    val isCustomToolsEnabled: Boolean = true,
+    // Rootless Linux distribution selection (single canonical sandbox)
+    val linuxDistro: LinuxDistroId = LinuxDistroId.DEBIAN_BOOKWORM,
+    val kaliAuthorizationScope: String = "",
+    val kaliAuthorizationGrantedAt: Long = 0L,
+    val kaliAuthorizationAcknowledged: Boolean = false
 )
 
 class SettingsRepository(
@@ -102,8 +114,32 @@ class SettingsRepository(
             }.getOrDefault(InferenceSource.LOCAL),
             externalApiBaseUrl = prefs.getString("external_api_base_url", "") ?: "",
             externalApiKey = secretPrefs.getString("external_api_key", "") ?: "",
-            externalModelId = prefs.getString("external_model_id", "") ?: ""
+            externalModelId = prefs.getString("external_model_id", "") ?: "",
+            isMemoryEnabled = prefs.getBoolean("memory_enabled", true),
+            contextTokenBudget = prefs.getInt("context_token_budget", 2048),
+            isAndroidSystemToolsEnabled = prefs.getBoolean("tool_android_system", true),
+            isCustomToolsEnabled = prefs.getBoolean("tool_custom", true),
+            linuxDistro = runCatching {
+                LinuxDistroId.valueOf(prefs.getString("linux_distro", LinuxDistroId.DEBIAN_BOOKWORM.name)!!)
+            }.getOrDefault(LinuxDistroId.DEBIAN_BOOKWORM),
+            kaliAuthorizationScope = prefs.getString("kali_auth_scope", "") ?: "",
+            kaliAuthorizationGrantedAt = prefs.getLong("kali_auth_granted_at", 0L),
+            kaliAuthorizationAcknowledged = prefs.getBoolean("kali_auth_acknowledged", false)
         )
+    }
+
+    fun kaliAuthorization(): KaliAuthorization? {
+        val value = _settings.value
+        return if (value.kaliAuthorizationAcknowledged && value.kaliAuthorizationGrantedAt > 0L &&
+            value.kaliAuthorizationScope.isNotBlank()
+        ) {
+            KaliAuthorization(
+                grantedAt = value.kaliAuthorizationGrantedAt,
+                scope = value.kaliAuthorizationScope,
+                acknowledgedPolicy = true,
+                grantedByUser = true
+            )
+        } else null
     }
 
     fun updateSettings(newSettings: AngiSettings) {
@@ -135,6 +171,14 @@ class SettingsRepository(
             .putString("inference_source", newSettings.inferenceSource.name)
             .putString("external_api_base_url", newSettings.externalApiBaseUrl)
             .putString("external_model_id", newSettings.externalModelId)
+            .putBoolean("memory_enabled", newSettings.isMemoryEnabled)
+            .putInt("context_token_budget", newSettings.contextTokenBudget)
+            .putBoolean("tool_android_system", newSettings.isAndroidSystemToolsEnabled)
+            .putBoolean("tool_custom", newSettings.isCustomToolsEnabled)
+            .putString("linux_distro", newSettings.linuxDistro.name)
+            .putString("kali_auth_scope", newSettings.kaliAuthorizationScope)
+            .putLong("kali_auth_granted_at", newSettings.kaliAuthorizationGrantedAt)
+            .putBoolean("kali_auth_acknowledged", newSettings.kaliAuthorizationAcknowledged)
             .apply()
         secretPrefs.edit()
             .putString("external_api_key", newSettings.externalApiKey)
@@ -159,7 +203,17 @@ class SettingsRepository(
             "android_read_file" -> _settings.value.isAndroidReadFileEnabled
             "android_write_file" -> _settings.value.isAndroidWriteFileEnabled
             "android_list_directory" -> true
-            else -> false
+            "battery_status",
+            "connectivity_status",
+            "clipboard_write",
+            "clipboard_read",
+            "post_notification",
+            "open_settings",
+            "launch_app",
+            "list_installed_apps",
+            "speak_text",
+            "toast_message" -> _settings.value.isAndroidSystemToolsEnabled
+            else -> _settings.value.isCustomToolsEnabled && toolName.startsWith("custom_")
         }
     }
 
@@ -179,7 +233,17 @@ class SettingsRepository(
             "android_read_file" -> true // Allowed for registered user grants
             "android_write_file" -> _settings.value.allowUnconfirmedAndroidWrite // User policy explicitly allows or prompts
             "android_list_directory" -> true
-            else -> false
+            "battery_status" -> true
+            "connectivity_status" -> true
+            "list_installed_apps" -> true
+            "toast_message" -> true
+            "speak_text" -> true
+            "clipboard_read" -> false // Privacy boundary: confirm before reading user clipboard
+            "clipboard_write",
+            "post_notification",
+            "open_settings",
+            "launch_app" -> false // Side effects require explicit confirmation
+            else -> false // Custom tools default to user confirmation unless explicitly declared safe
         }
     }
 
@@ -199,7 +263,17 @@ class SettingsRepository(
             "linux_process_kill" -> current.copy(isLinuxProcessToolsEnabled = enabled)
             "android_read_file" -> current.copy(isAndroidReadFileEnabled = enabled)
             "android_write_file" -> current.copy(isAndroidWriteFileEnabled = enabled)
-            else -> current
+            "battery_status",
+            "connectivity_status",
+            "clipboard_write",
+            "clipboard_read",
+            "post_notification",
+            "open_settings",
+            "launch_app",
+            "list_installed_apps",
+            "speak_text",
+            "toast_message" -> current.copy(isAndroidSystemToolsEnabled = enabled)
+            else -> if (toolName.startsWith("custom_")) current.copy(isCustomToolsEnabled = enabled) else current
         }
         updateSettings(updated)
     }

@@ -22,8 +22,8 @@ android {
     applicationId = "com.aistudio.angi.wkvq"
     minSdk = 27
     targetSdk = 36
-    versionCode = 22
-    versionName = "0.2.10"
+    versionCode = 23
+    versionName = "0.2.11"
 
     ndk {
       abiFilters.clear()
