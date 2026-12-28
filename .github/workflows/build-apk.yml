@@ -111,7 +111,11 @@ jobs:
       - name: Dump unit test reports
         if: always()
         run: |
-          find app/build/reports/tests -type f -name "*.xml" -exec sh -c 'echo "=== $1 ==="; cat "$1"' _ {} \;
+          for d in app/build/test-results; do
+            if [ -d "$d" ]; then
+              find "$d" -type f -name "*.xml" -exec sh -c 'echo "=== $1 ==="; cat "$1"' _ {} \;
+            fi
+          done
 
       - name: Run Android Lint
         run: ./gradlew lintDebug --stacktrace
