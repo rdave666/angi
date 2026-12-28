@@ -1,6 +1,7 @@
 package com.example.angi.domain.memory
 
 import com.example.angi.data.db.MemoryDao
+import com.example.angi.data.db.MemoryEntity
 import kotlin.math.exp
 import kotlin.math.min
 import java.util.UUID
@@ -194,7 +195,7 @@ class MemoryService(
                 importance = 6,
                 key = "lesson $value"
             )
-            candidates.putIfAbsent(normalizeKey(candidate.key), candidate)
+            candidates.putIfAbsent(normalizeKey(candidate.key ?: value), candidate)
             if (candidates.size >= MAX_ASSISTANT_EXTRACTIONS) break
         }
         return candidates.values.map { remember(it, conversationId) }

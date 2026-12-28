@@ -214,6 +214,7 @@ Operate as an agent, not a chatbot that only gives instructions:
         var plan = initialPlan
         var toolStepCount = initialToolSteps
         var reflectionCount = initialReflectionCount
+        var autoConfirm = toolConfirmed
 
         while (toolStepCount + reflectionCount < MAX_TOOL_STEPS + MAX_REFLECTION_STEPS) {
             _generationState.value = GenerationState.Preparing(
@@ -386,7 +387,7 @@ Operate as an agent, not a chatbot that only gives instructions:
             val rawToolResult = toolExecutor.execute(
                 toolName = toolCall.name,
                 arguments = toolCall.arguments,
-                confirmed = toolConfirmed,
+                confirmed = autoConfirm,
                 context = ToolExecutionContext(conversationId)
             )
 
@@ -416,7 +417,7 @@ Operate as an agent, not a chatbot that only gives instructions:
             )
             plan = consumed.plan
             currentHistory = consumed.history
-            toolConfirmed = false
+            autoConfirm = false
         }
 
         val limitMessage = "Stopped: bounded autonomous step budget reached before verification."
