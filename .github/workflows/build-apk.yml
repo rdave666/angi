@@ -77,11 +77,8 @@ jobs:
             -out debug.keystore \
             -passout pass:android
 
-          SIGNING_SHA256=$(keytool -list -v \
-            -keystore debug.keystore \
-            -storepass android \
-            -alias androiddebugkey \
-            | sed -n 's/^[[:space:]]*SHA256: //p' \
+          SIGNING_SHA256=$(openssl x509 -in testkey.x509.pem -noout -fingerprint -sha256 \
+            | cut -d= -f2 \
             | tr -d ':' \
             | tr '[:upper:]' '[:lower:]')
 
