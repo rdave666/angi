@@ -32,7 +32,7 @@ import java.util.concurrent.TimeUnit
 class DynamicToolProvider(
     private val repository: CustomToolRepository,
     private val httpClient: OkHttpClient = OkHttpClient(),
-    private val shellBridge: suspend (command: String, context: ToolExecutionContext) -> ToolResult? = null
+    private val shellBridge: suspend (command: String, context: ToolExecutionContext) -> ToolResult? = { _, _ -> null }
 ) {
     private val registeredDynamicNames = LinkedHashSet<String>()
 
