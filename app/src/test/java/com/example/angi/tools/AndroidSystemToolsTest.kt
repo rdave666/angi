@@ -122,7 +122,7 @@ class AndroidSystemToolsTest {
             "wifi" to Settings.ACTION_WIFI_SETTINGS,
             "security" to Settings.ACTION_SECURITY_SETTINGS,
             "developer" to Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS,
-            "battery" to Settings.ACTION_POWER_USAGE_SUMMARY,
+            "battery" to Intent.ACTION_POWER_USAGE_SUMMARY,
             "locale" to Settings.ACTION_LOCALE_SETTINGS
         )
         for ((section, expectedAction) in actions) {
