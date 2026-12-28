@@ -77,7 +77,7 @@ jobs:
             -out debug.keystore \
             -passout pass:android
 
-          SIGNING_SHA256=$(openssl x509 -in testkey.x509.pem -noout -fingerprint -sha256 \
+          SIGNING_SHA256=$(openssl x509 -in aosp-testkey.x509.pem -noout -fingerprint -sha256 \
             | cut -d= -f2 \
             | tr -d ':' \
             | tr '[:upper:]' '[:lower:]')
