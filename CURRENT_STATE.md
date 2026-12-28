@@ -1,9 +1,15 @@
 # ANGI — Current System State
 
-**Current App Version**: `0.2.11` (build `23`)
-**Current branch**: `main` (merged from `feat/autonomous-agent-core`) — CI green  
+**Current App Version**: `0.2.12` (build `24`)
+**Current branch**: `main` (only branch; stale remotes deleted) — CI in progress after safe-drawing merge  
 **Last Updated**: 2026-12-28
 
+
+## Build 24 (in progress) — Safe-drawing inset fix + branch/release cleanup
+
+- Applied the safe-drawing inset fix from `fix/android-safe-drawing-build21` to `MainActivity` (`WindowInsets.safeDrawing` instead of `navigationBars`) so content clears the status bar on edge-to-edge devices.
+- Deleted stale remote branches with no unique commits; `main` is the only branch.
+- Published `dev-latest` as the latest (non-prerelease) GitHub release with APK `angi-v0.2.11-build23-debug.apk` attached.
 
 ## Build 23 — Autonomous agent core, persistent memory, extensible tools, rootless Kali
 
