@@ -209,6 +209,7 @@ class MemoryServiceTest {
         dao.getAll().forEach { dao.update(it.copy(updatedAt = now - 30 * day)) }
         service.remember(MemoryCandidate("Low recent fact", MemoryKind.FACT, 2, "low-recent"))
 
+        println("capPruning remaining keys: " + service.getAllMemories().map { it.key })
         assertEquals(3, dao.count())
         assertNotNull(service.getAllMemories().firstOrNull { it.key == "high" })
         assertNotNull(service.getAllMemories().firstOrNull { it.key == "mid" })

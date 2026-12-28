@@ -142,6 +142,9 @@ object CustomToolValidator {
     }
 
     private fun checkPlaceholders(template: String, spec: CustomToolSpec): String? {
+        if (Regex("\\{\\}").containsMatchIn(template)) {
+            return "Tool '${spec.name}' has a malformed placeholder in its template"
+        }
         val stripped = template.replace(PLACEHOLDER_REGEX, "")
         if (stripped.any { it == '{' || it == '}' }) {
             return "Tool '${spec.name}' has a malformed placeholder in its template"
