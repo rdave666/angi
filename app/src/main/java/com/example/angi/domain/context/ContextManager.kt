@@ -154,7 +154,7 @@ class ContextManager(val budget: ContextBudget = ContextBudget()) {
     ): List<Message> = messages.map { message ->
         if (message !is Message.Tool) return@map message
         val (output, changed) = compactOutput(message.result.output, maxChars)
-        if (changed) {
+        if (changed > 0) {
             compactedIds.add(message.id)
             message.copy(result = message.result.copy(output = output))
         } else {

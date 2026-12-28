@@ -29,7 +29,7 @@ data class LinuxDistroDefinition(
  */
 object LinuxDistroCatalog {
     private const val LXC_BASE = "https://images.linuxcontainers.org"
-    private const val RESOLV_CONF =
+    internal const val RESOLV_CONF =
         "nameserver 8.8.8.8\nnameserver 1.1.1.1\nnameserver 8.8.4.4\n"
 
     val DEBIAN = LinuxDistroDefinition(
@@ -169,6 +169,6 @@ object LinuxDistroConfigurator {
             true
         }.getOrElse { resolvConf.delete() }
         check(cleared) { "Cannot replace existing etc/resolv.conf with NOFOLLOW semantics" }
-        Files.write(path, RESOLV_CONF.toByteArray(Charsets.UTF_8))
+        Files.write(path, LinuxDistroCatalog.RESOLV_CONF.toByteArray(Charsets.UTF_8))
     }
 }

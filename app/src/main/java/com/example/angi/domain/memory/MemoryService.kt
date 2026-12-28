@@ -4,7 +4,7 @@ import com.example.angi.data.db.MemoryDao
 import kotlin.math.exp
 import kotlin.math.min
 import java.util.UUID
-import kotlin.math.log1p
+import kotlin.math.ln
 
 /**
  * Pure-Kotlin persistent memory engine. No Android or org.json dependencies so it is
@@ -240,7 +240,7 @@ class MemoryService(
                 val overlapRatio = overlap.size.toDouble() / queryTokens.size
                 val importanceScore = (entry.importance / 10.0) * 2.0
                 val recencyScore = recencyFactor(entry.updatedAt, now)
-                val usageScore = 1.0 + log1p(entry.useCount.coerceAtLeast(0).toDouble()) * 0.05
+                val usageScore = 1.0 + ln(1.0 + entry.useCount.coerceAtLeast(0).toDouble()) * 0.05
                 val score = overlapRatio * 4.0 + importanceScore + recencyScore + usageScore * 0.25
                 Triple(entry, score, overlap.toSet())
             }

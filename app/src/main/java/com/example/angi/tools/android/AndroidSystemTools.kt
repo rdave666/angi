@@ -355,7 +355,7 @@ class OpenSettingsTool(context: Context) : AngiTool {
                 "wifi" -> Settings.ACTION_WIFI_SETTINGS
                 "security" -> Settings.ACTION_SECURITY_SETTINGS
                 "developer" -> Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS
-                "battery" -> Settings.ACTION_POWER_USAGE_SUMMARY
+                "battery" -> Intent.ACTION_POWER_USAGE_SUMMARY
                 "locale" -> Settings.ACTION_LOCALE_SETTINGS
                 else -> return@withContext invalidArgs(
                     definition,
@@ -519,9 +519,6 @@ class SpeakTextTool(context: Context) : AngiTool {
                 }
                 override fun onError(id: String?) {
                     if (id == utteranceId) finished.complete("TextToSpeech reported a synthesis/playback error")
-                }
-                override fun onStopped(id: String?) {
-                    if (id == utteranceId) finished.complete("TextToSpeech playback was stopped")
                 }
             })
 

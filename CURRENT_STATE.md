@@ -1,9 +1,18 @@
 # ANGI — Current System State
 
-**Current App Version**: `0.2.10` (build `22`)
-**Current branch**: `fix/debian-rootfs-persistence` — pending CI verification and merge  
-**Last Updated**: 2026-10-12
+**Current App Version**: `0.2.11` (build `23`)
+**Current branch**: `feat/autonomous-agent-core` — pending CI verification and merge  
+**Last Updated**: 2026-12-28
 
+
+## Build 23 — Autonomous agent core, persistent memory, extensible tools, rootless Kali
+
+- **Objective/plan loop**: `ConversationService` now runs objective → plan → tool → observation → adaptation with bounded reflection, explicit `ExecutionEvidence`, truthful `VERIFIED`/`UNVERIFIED` outcomes and failure recovery guidance. `GenerationState.AwaitingConfirmation` now resumes via `confirmPendingTool()` / `denyPendingTool()` instead of stalling.
+- **Memory & context**: Room `memories` table with non-destructive `MIGRATION_1_2` (preserves conversations/models); `MemoryService` extracts and recalls durable facts/preferences/objectives/lessons; `ContextManager` compacts long tool output and windows history to a configurable token budget while protecting recent turns and tool failures.
+- **Tools & permissions**: 10 real Android system tools (battery, connectivity, clipboard, notification, settings, app launch/list, TTS, toast) plus persisted custom HTTP/shell tool manifests with host allowlists, strict placeholder escaping and no redirects. Sensitive actions require explicit approval in Chat.
+- **Rootless Kali**: selectable Kali Linux rolling ARM64 in the same canonical `filesDir/linux-sandbox` PRoot tree (no second runtime, no root), with consent-gated authorised security toolkit installation (`KaliAuthorizationPolicy`, 365-day expiry).
+- **Local/remote parity**: Chat input state now follows the selected local or external inference source; GenieX emits each tool request once per generation.
+- **Verification**: new JUnit4/Robolectric suites for agent core, memory, context, custom/Android tools, Kali spec/authorization and capability policy. Physical S23 acceptance still pending. Do not mark device-verified until run on hardware.
 
 ## Build 22 — Rootfs persistence + GLM base URL repair
 

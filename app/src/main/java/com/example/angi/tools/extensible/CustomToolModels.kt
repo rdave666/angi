@@ -34,7 +34,7 @@ object CustomToolValidator {
     private val HOST_REGEX = Regex("^[A-Za-z0-9.-]+$")
     private val PLACEHOLDER_REGEX = Regex("\\{([^{}]*)\\}")
     private val ALLOWED_METHODS = setOf("GET", "POST", "PUT", "DELETE", "PATCH")
-    private val SHELL_FORBIDDEN = listOf(";", "&&", "||", "|", ">", "<", "`", "$(", "${", "&", "\n", "\r")
+    private val SHELL_FORBIDDEN = listOf(";", "&&", "||", "|", ">", "<", "`", "$(", "${", "&", "\\n", "\\r")
 
     /** Names owned by ANGI's built-in Android/Linux tools; custom tools cannot shadow them. */
     private val RESERVED_NAMES = setOf(

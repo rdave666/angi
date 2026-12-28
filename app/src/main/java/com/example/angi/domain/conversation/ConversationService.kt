@@ -57,7 +57,7 @@ class ConversationService(
     companion object {
         const val MAX_TOOL_STEPS = 8
         private const val MAX_REFLECTION_STEPS = 2
-        private const val AUTONOMOUS_PROTOCOL = """
+        private val AUTONOMOUS_PROTOCOL = """
 You are ANGI, a local-first autonomous AI assistant on Samsung Galaxy S23 Ultra (Snapdragon 8 Gen 2).
 Operate as an agent, not a chatbot that only gives instructions:
 1. Work through the active objective and plan step by step.
@@ -249,9 +249,10 @@ Operate as an agent, not a chatbot that only gives instructions:
                 memories = recalledMemories,
                 planText = plan.formatForPrompt()
             )
-            val windowedHistory = prepared?.messages ?: currentHistory
+            val rawWindow = prepared?.messages ?: currentHistory
+            val windowedHistory = if (useExternal) sanitizeExternalWindow(rawWindow) else rawWindow
             _contextStats.value = ContextStats(
-                estimatedTokens = prepared?.estimatedTokens ?: estimateTokens(windowedHistory) + estimateTokens(effectiveSystem),
+                estimatedTokens = prepared?.estimatedTokens ?: (estimateTokens(windowedHistory) + effectiveSystem.length / 4),
                 budgetTokens = contextManager?.budget?.maxTokens ?: settings.contextLength,
                 droppedMessages = prepared?.droppedCount ?: 0,
                 compactedToolOutputs = prepared?.compactedToolOutputs ?: 0,
@@ -583,6 +584,33 @@ Operate as an agent, not a chatbot that only gives instructions:
             activeInferenceEngine = null
             _pendingConfirmation.value = null
             _generationState.value = GenerationState.Idle
+        }
+    }
+
+    /** OpenAI-compatible APIs reject orphan tool results or unanswered tool calls. */
+    private fun sanitizeExternalWindow(messages: List<Message>): List<Message> {
+        val validToolIds = mutableSetOf<String>()
+        var pendingCallId: String? = null
+        for (message in messages) {
+            when (message) {
+                is Message.Assistant -> pendingCallId = message.toolCall?.id
+                is Message.Tool -> {
+                    if (pendingCallId != null && message.result.callId == pendingCallId) {
+                        validToolIds.add(pendingCallId)
+                    }
+                    pendingCallId = null
+                }
+                else -> pendingCallId = null
+            }
+        }
+        return messages.filter { message ->
+            message !is Message.Tool || message.result.callId in validToolIds
+        }.map { message ->
+            if (message is Message.Assistant && message.toolCall != null && message.toolCall.id !in validToolIds) {
+                message.copy(toolCall = null)
+            } else {
+                message
+            }
         }
     }
 

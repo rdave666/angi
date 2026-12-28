@@ -2,7 +2,17 @@
 
 # ANGI
 
-**Current version: 0.2.10 (build 22)**
+**Current version: 0.2.11 (build 23)**
+
+## Autonomous agent core, memory, extensible tools and rootless Kali (0.2.11)
+
+- **Objective-driven execution:** ANGI builds an inspectable plan for each objective, independently selects and executes real tools, observes results, adapts on failure with bounded retries/reflection, and reports a `VERIFIED` or `UNVERIFIED` outcome backed by real successful tool evidence. Tool calls that cross a permission boundary pause for explicit **Approve / Deny** in Chat and resume from the exact pending state.
+- **Persistent memory & dynamic context:** Facts, preferences, objectives and lessons are stored in Room and survive restarts (non-destructive database migration). `ContextManager` compacts long tool outputs, injects recalled memories and the active plan, and keeps recent messages and failures inside a configurable token budget.
+- **Extensible tools:** Settings → *Autonomous Memory & Context* imports/exports custom tool manifests (host-allowlisted HTTP or escaped PRoot shell templates, no credentials in manifests) and toggles 10 real Android system tools (battery, connectivity, clipboard, notifications, settings, app launch/list, TTS, toast). Privacy/side-effect tools always require confirmation.
+- **Rootless Kali Linux:** Choose Debian 12 or Kali Rolling in Settings; both populate the single canonical `filesDir/linux-sandbox` PRoot tree with mandatory `--link2symlink` and `-L`. Kali security tooling (`nmap`, `tcpdump`, `dnsutils`, `hashcat`, `john`, `kali-tools-top10`, etc.) is excluded from the base image and installed only after explicit authorised-use consent with a nonblank scope and 365-day expiry. Everything remains rootless PRoot; no Android root is requested.
+- **Optional remote providers:** Local GenieX remains the default and works offline; external OpenAI-compatible providers remain optional and now share the same autonomous loop, memory and tool policy.
+
+Physical Samsung Galaxy S23 Ultra acceptance for the new installer/toolkit flows remains required.
 
 ## Debian persistence and external v4 provider fix (0.2.10)
 
