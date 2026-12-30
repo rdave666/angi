@@ -17,6 +17,7 @@ data class LinuxDistroDefinition(
     val markerId: String,
     val displayName: String,
     val version: String,
+    val lxcProduct: String,
     val lxcRelease: String,
     val archiveName: String,
     val basePackages: List<String>,
@@ -37,6 +38,7 @@ object LinuxDistroCatalog {
         markerId = "debian-bookworm",
         displayName = "Debian 12 (Bookworm)",
         version = "12 (Bookworm)",
+        lxcProduct = "debian",
         lxcRelease = "bookworm",
         archiveName = "rootfs.tar.xz",
         basePackages = listOf(
@@ -65,6 +67,7 @@ object LinuxDistroCatalog {
         markerId = "kali-rolling",
         displayName = "Kali Linux (Rolling)",
         version = "Rolling",
+        lxcProduct = "kali",
         lxcRelease = "current",
         archiveName = "rootfs.tar.xz",
         basePackages = listOf(
@@ -98,24 +101,28 @@ object LinuxDistroCatalog {
             ?: throw IllegalArgumentException("Unknown Linux distro marker: $markerId")
 
     /**
-     * Picks the newest "default" image for [release] and [arch] from an LXC
+     * Picks the newest "default" image for [product], [release] and [arch] from an LXC
      * `meta/1.0/index-user` document. Lines have the form:
      * `distro;release;arch;variant;date;/images/.../`
      * Date selection is lexicographic (timestamps such as `20261227_17:14` sort correctly).
      */
-    fun selectImageUrl(indexText: String, release: String, arch: String): String {
+    fun selectImageUrl(indexText: String, product: String, release: String, arch: String): String {
         val candidates = indexText.lineSequence()
             .map { it.trim() }
             .filter { it.isNotEmpty() }
             .map { line -> line to line.split(';') }
             .filter { (_, parts) ->
-                parts.size >= 6 && parts[1] == release && parts[2] == arch && parts[3] == "default"
+                parts.size >= 6 &&
+                    parts[0] == product &&
+                    parts[1] == release &&
+                    parts[2] == arch &&
+                    parts[3] == "default"
             }
 
         val (line, parts) = candidates.maxWithOrNull(
             compareBy<Pair<String, List<String>>> { it.second[4] }.thenBy { it.second[5] }
         ) ?: throw IOException(
-            "No LXC image found for release='$release', arch='$arch', variant='default'"
+            "No LXC image found for product='$product', release='$release', arch='$arch', variant='default'"
         )
 
         val path = parts[5].trim().takeIf { it.isNotEmpty() }

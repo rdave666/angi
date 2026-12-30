@@ -20,48 +20,52 @@ class KaliDistroSpecTest {
     val temp = TemporaryFolder()
 
     private val sampleIndex = """
+        archlinux;current;arm64;default;20261230_04:18;/images/archlinux/current/arm64/default/20261230_04:18/
         kali;current;arm64;default;20261220_08:00;/images/kali/current/arm64/default/20261220_08:00/
         kali;current;arm64;default;20261227_17:14;/images/kali/current/arm64/default/20261227_17:14/
         kali;current;arm64;default;20261225_12:00;/images/kali/current/arm64/default/20261225_12:00/
         kali;current;arm64;minimal;20261228_01:00;/images/kali/current/arm64/minimal/20261228_01:00/
         debian;bookworm;arm64;default;20261228_02:00;/images/debian/bookworm/arm64/default/20261228_02:00/
+        voidlinux;current;arm64;default;20261229_17:10;/images/voidlinux/current/arm64/default/20261229_17:10/
         kali;current;amd64;default;20261228_03:00;/images/kali/current/amd64/default/20261228_03:00/
     """.trimIndent()
 
     @Test
     fun selectImageUrlPicksNewestDefaultVariant() {
+        // Must pick Kali (not newer Arch/Void "current" images) and newest Kali default.
         assertEquals(
             "https://images.linuxcontainers.org/images/kali/current/arm64/default/20261227_17:14/rootfs.tar.xz",
-            LinuxDistroCatalog.selectImageUrl(sampleIndex, "current", "arm64")
+            LinuxDistroCatalog.selectImageUrl(sampleIndex, "kali", "current", "arm64")
         )
         assertEquals(
             "https://images.linuxcontainers.org/images/debian/bookworm/arm64/default/20261228_02:00/rootfs.tar.xz",
-            LinuxDistroCatalog.selectImageUrl(sampleIndex, "bookworm", "arm64")
+            LinuxDistroCatalog.selectImageUrl(sampleIndex, "debian", "bookworm", "arm64")
         )
         assertEquals(
             "https://images.linuxcontainers.org/images/kali/current/amd64/default/20261228_03:00/rootfs.tar.xz",
-            LinuxDistroCatalog.selectImageUrl(sampleIndex, "current", "amd64")
+            LinuxDistroCatalog.selectImageUrl(sampleIndex, "kali", "current", "amd64")
         )
     }
 
     @Test
     fun selectImageUrlFailsClearlyWhenMissingOrMalformed() {
-        for ((release, arch, index) in listOf(
-            Triple("current", "armhf", sampleIndex),
-            Triple("bookworm", "arm64", ""),
-            Triple("unknown", "arm64", sampleIndex),
-            Triple("current", "arm64", "kali;current;arm64;minimal;20261228_01:00;/images/kali/minimal/")
+        for ((product, release, arch, index) in listOf(
+            listOf("kali", "current", "armhf", sampleIndex),
+            listOf("debian", "bookworm", "arm64", ""),
+            listOf("kali", "unknown", "arm64", sampleIndex),
+            listOf("kali", "current", "arm64", "kali;current;arm64;minimal;20261228_01:00;/images/kali/minimal/"),
+            listOf("debian", "current", "arm64", sampleIndex) // wrong product for release
         )) {
             try {
-                LinuxDistroCatalog.selectImageUrl(index, release, arch)
-                fail("Expected IOException for release=$release arch=$arch")
+                LinuxDistroCatalog.selectImageUrl(index, product, release, arch)
+                fail("Expected IOException for product=$product release=$release arch=$arch")
             } catch (e: IOException) {
                 assertTrue(e.message!!.contains("No LXC image found"))
             }
         }
         try {
             LinuxDistroCatalog.selectImageUrl(
-                "kali;current;arm64;default;20261227_17:14;", "current", "arm64"
+                "kali;current;arm64;default;20261227_17:14;", "kali", "current", "arm64"
             )
             fail("Expected IOException for malformed index line")
         } catch (e: IOException) {

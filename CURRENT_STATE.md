@@ -1,15 +1,22 @@
 # ANGI — Current System State
 
-**Current App Version**: `0.2.12` (build `24`)
-**Current branch**: `main` (only branch; stale remotes deleted) — CI in progress after safe-drawing merge  
-**Last Updated**: 2026-12-28
+**Current App Version**: `0.2.12` (build `26`)
+**Current branch**: `main` (only branch)
+**Last Updated**: 2026-12-30
 
 
-## Build 24 (in progress) — Safe-drawing inset fix + branch/release cleanup
+## Build 26 (in progress) — Kali rootfs image selection fix
 
-- Applied the safe-drawing inset fix from `fix/android-safe-drawing-build21` to `MainActivity` (`WindowInsets.safeDrawing` instead of `navigationBars`) so content clears the status bar on edge-to-edge devices.
-- Deleted stale remote branches with no unique commits; `main` is the only branch.
-- Published `dev-latest` as the latest (non-prerelease) GitHub release with APK `angi-v0.2.11-build23-debug.apk` attached.
+- Fixed Kali initial install failing with "apt command can't be found": `LinuxDistroCatalog.selectImageUrl` now filters by LXC product name (`kali`/`debian`), not just release/arch. The old code could pick Arch/Void `current` arm64 images (newer timestamp) instead of Kali.
+
+## Build 25 — Startup crash fix
+
+- Fixed startup crash (Room schema validation): `MemoryEntity` now declares `index_memories_key`/`index_memories_updatedAt`; added idempotent `MIGRATION_2_3` and registered it.
+
+## Build 24 — Safe-drawing inset fix + branch/release cleanup
+
+- Applied safe-drawing inset fix (`WindowInsets.safeDrawing`) so content clears the status bar.
+- Stale remote branches deleted; `main` is the only branch.
 
 ## Build 23 — Autonomous agent core, persistent memory, extensible tools, rootless Kali
 

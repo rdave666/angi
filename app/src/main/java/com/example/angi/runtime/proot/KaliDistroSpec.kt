@@ -49,7 +49,14 @@ object KaliDistroSpec {
     /** Resolves the newest Kali current/arm64 rootfs URL from the LXC image index. */
     fun rootfsUrls(arch: String = detectArch()): List<String> {
         val index = URL(LXC_INDEX).openStream().bufferedReader().use { it.readText() }
-        return listOf(LinuxDistroCatalog.selectImageUrl(index, LinuxDistroCatalog.KALI.lxcRelease, arch))
+        return listOf(
+            LinuxDistroCatalog.selectImageUrl(
+                index,
+                LinuxDistroCatalog.KALI.lxcProduct,
+                LinuxDistroCatalog.KALI.lxcRelease,
+                arch
+            )
+        )
     }
 
     fun configure(rootfsDir: File) {
