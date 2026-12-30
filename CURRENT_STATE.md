@@ -1,6 +1,6 @@
 # ANGI — Current System State
 
-**Current App Version**: `0.2.12` (build `26`)
+**Current App Version**: `0.2.12` (build auto from CI run number on main)
 **Current branch**: `main` (only branch)
 **Last Updated**: 2026-12-30
 

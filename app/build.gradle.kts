@@ -18,11 +18,15 @@ android {
   namespace = "com.example"
   compileSdk { version = release(36) { minorApiLevel = 1 } }
 
+  val ciVersionCode = (project.findProperty("ciVersionCode") as String?)
+    ?.toIntOrNull()
+    ?.takeIf { it > 0 }
+
   defaultConfig {
     applicationId = "com.aistudio.angi.wkvq"
     minSdk = 27
     targetSdk = 36
-    versionCode = 26
+    versionCode = ciVersionCode ?: 26
     versionName = "0.2.12"
 
     ndk {

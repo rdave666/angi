@@ -19,6 +19,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    env:
+      ORG_GRADLE_PROJECT_ciVersionCode: ${{ github.run_number }}
 
     steps:
       - name: Checkout repository
@@ -129,16 +131,20 @@ jobs:
           fi
           echo "Found raw APK: $RAW_APK_PATH"
 
-          # Extract versionName and versionCode from Gradle
-          VERSION_NAME=$(grep 'versionName =' app/build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
-          VERSION_CODE=$(grep 'versionCode =' app/build.gradle.kts | head -n 1 | sed -E 's/.*= *([0-9]+).*/\1/')
-
-          if [ -z "$VERSION_NAME" ] || [ -z "$VERSION_CODE" ]; then
-            METADATA_FILE=$(find app/build/outputs/apk/debug -name "output-metadata.json" | head -n 1)
-            if [ -f "$METADATA_FILE" ]; then
-              VERSION_NAME=$(jq -r '.elements[0].versionName // empty' "$METADATA_FILE")
-              VERSION_CODE=$(jq -r '.elements[0].versionCode // empty' "$METADATA_FILE")
-            fi
+          # Extract versionName/versionCode. Prefer output-metadata.json (reflects the actual
+          # built APK, including CI overrides) then fall back to build.gradle.kts.
+          VERSION_NAME=""
+          VERSION_CODE=""
+          METADATA_FILE=$(find app/build/outputs/apk/debug -name "output-metadata.json" | head -n 1)
+          if [ -f "$METADATA_FILE" ]; then
+            VERSION_NAME=$(jq -r '.elements[0].versionName // empty' "$METADATA_FILE")
+            VERSION_CODE=$(jq -r '.elements[0].versionCode // empty' "$METADATA_FILE")
+          fi
+          if [ -z "$VERSION_NAME" ]; then
+            VERSION_NAME=$(grep 'versionName =' app/build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
+          fi
+          if [ -z "$VERSION_CODE" ]; then
+            VERSION_CODE="${GITHUB_RUN_NUMBER:-$(grep 'versionCode =' app/build.gradle.kts | head -n 1 | sed -E 's/.*= *([0-9]+).*/\1/')}"
           fi
 
           if [ -z "$VERSION_NAME" ] || [ -z "$VERSION_CODE" ]; then
@@ -209,14 +215,14 @@ jobs:
           COMMIT_SHA="${{ github.sha }}"
 
           RELEASE_NOTES=$(cat <<EOF
-          ## ANGI Development Build
+          ## ANGI ${VERSION_NAME} (build ${VERSION_CODE})
 
           - **Version**: ${VERSION_NAME}
-          - **Build**: ${VERSION_CODE}
+          - **Build**: ${VERSION_CODE} (CI run ${GITHUB_RUN_NUMBER})
           - **Commit**: ${COMMIT_SHA}
           - **Build Date**: ${BUILD_DATE}
 
-          *Debug / development build*
+          Debug / development build signed with the stable AOSP dev key.
           EOF
           )
 
@@ -226,28 +232,15 @@ jobs:
           git tag -f dev-latest "${COMMIT_SHA}"
           git push -f origin dev-latest || true
 
-          # If the rolling release tag exists, replace previous assets before uploading new APK
+          # Delete and recreate the release so the published date is always current.
           if gh release view dev-latest >/dev/null 2>&1; then
-            echo "dev-latest release exists. Replacing previous APK assets..."
-            for asset in $(gh release view dev-latest --json assets --jq '.assets[].name'); do
-              echo "Deleting old asset: $asset"
-              gh release delete-asset dev-latest "$asset" --yes || true
-            done
-
-            echo "Updating rolling release notes..."
-            gh release edit dev-latest \
-              --title "ANGI Development Build" \
-              --notes "$RELEASE_NOTES" \
-              --target "${COMMIT_SHA}" \
-              --prerelease
-
-            echo "Attaching new versioned APK asset..."
-            gh release upload dev-latest "$APK_FILE" --clobber
-          else
-            echo "Creating dev-latest rolling release..."
-            gh release create dev-latest "$APK_FILE" \
-              --title "ANGI Development Build" \
-              --notes "$RELEASE_NOTES" \
-              --target "${COMMIT_SHA}" \
-              --prerelease
+            echo "Deleting previous dev-latest release (keeping tag)..."
+            gh release delete dev-latest --yes || true
           fi
+
+          echo "Creating current dev-latest release..."
+          gh release create dev-latest "$APK_FILE" \
+            --title "ANGI v${VERSION_NAME} (build ${VERSION_CODE})" \
+            --notes "$RELEASE_NOTES" \
+            --target "${COMMIT_SHA}" \
+            --latest
