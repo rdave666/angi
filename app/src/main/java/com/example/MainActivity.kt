@@ -4,12 +4,14 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Build
@@ -29,6 +31,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextAlign
@@ -91,65 +94,72 @@ fun AngiMainApp() {
     val settingsViewModel: SettingsViewModel = viewModel()
     val diagnosticsViewModel: DiagnosticsViewModel = viewModel()
 
+    val density = LocalDensity.current
+    val imeVisible = WindowInsets.ime.getBottom(density) > 0
+
     Scaffold(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier
+            .fillMaxSize()
+            .imePadding(),
         containerColor = AngiDarkBackground,
-        contentWindowInsets = WindowInsets.safeDrawing,
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         bottomBar = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(AngiDarkSurface)
-            ) {
-                Text(
-                    text = "ANGI v${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE})",
-                    fontSize = 10.sp,
-                    color = AngiTextTertiary,
-                    textAlign = TextAlign.Center,
+            AnimatedVisibility(visible = !imeVisible) {
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(top = 4.dp, bottom = 2.dp)
-                        .testTag("app_version_footer")
-                )
-                NavigationBar(
-                    containerColor = AngiDarkSurface,
-                    tonalElevation = 6.dp
+                        .background(AngiDarkSurface)
                 ) {
-                AngiNavDestination.values().forEach { destination ->
-                    val isSelected = currentDestination == destination
-                    NavigationBarItem(
-                        selected = isSelected,
-                        onClick = {
-                            currentDestination = destination
-                            if (destination == AngiNavDestination.CHAT) {
-                                chatViewModel.refreshActiveModel()
-                            }
-                        },
-                        icon = {
-                            Icon(
-                                imageVector = destination.icon,
-                                contentDescription = destination.title
-                            )
-                        },
-                        label = {
-                            Text(
-                                text = destination.title,
-                                fontSize = 11.sp
-                            )
-                        },
-                        colors = NavigationBarItemDefaults.colors(
-                            selectedIconColor = AngiDarkBackground,
-                            selectedTextColor = AngiPrimary,
-                            indicatorColor = AngiPrimary,
-                            unselectedIconColor = AngiTextTertiary,
-                            unselectedTextColor = AngiTextTertiary
-                        ),
-                        modifier = Modifier.testTag(destination.testTag)
+                    Text(
+                        text = "ANGI v${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE})",
+                        fontSize = 10.sp,
+                        color = AngiTextTertiary,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp, bottom = 2.dp)
+                            .testTag("app_version_footer")
                     )
+                    NavigationBar(
+                        containerColor = AngiDarkSurface,
+                        tonalElevation = 6.dp
+                    ) {
+                        AngiNavDestination.values().forEach { destination ->
+                            val isSelected = currentDestination == destination
+                            NavigationBarItem(
+                                selected = isSelected,
+                                onClick = {
+                                    currentDestination = destination
+                                    if (destination == AngiNavDestination.CHAT) {
+                                        chatViewModel.refreshActiveModel()
+                                    }
+                                },
+                                icon = {
+                                    Icon(
+                                        imageVector = destination.icon,
+                                        contentDescription = destination.title
+                                    )
+                                },
+                                label = {
+                                    Text(
+                                        text = destination.title,
+                                        fontSize = 11.sp
+                                    )
+                                },
+                                colors = NavigationBarItemDefaults.colors(
+                                    selectedIconColor = AngiDarkBackground,
+                                    selectedTextColor = AngiPrimary,
+                                    indicatorColor = AngiPrimary,
+                                    unselectedIconColor = AngiTextTertiary,
+                                    unselectedTextColor = AngiTextTertiary
+                                ),
+                                modifier = Modifier.testTag(destination.testTag)
+                            )
+                        }
+                    }
                 }
             }
         }
-    }
     ) { innerPadding ->
         when (currentDestination) {
             AngiNavDestination.CHAT -> {

@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -54,16 +55,25 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.launch
 import com.example.angi.domain.conversation.GenerationState
 import com.example.angi.domain.conversation.Message
 import com.example.ui.theme.AngiDarkBackground
@@ -87,17 +97,35 @@ fun ChatScreen(
 ) {
     val uiState by viewModel.uiState.collectAsState()
     val listState = rememberLazyListState()
+    val coroutineScope = rememberCoroutineScope()
+    val isNearBottom by remember {
+        derivedStateOf {
+            val layout = listState.layoutInfo
+            val lastVisible = layout.visibleItemsInfo.lastOrNull()?.index ?: 0
+            val total = layout.totalItemsCount
+            total == 0 || lastVisible >= total - 2
+        }
+    }
 
-    // Auto-scroll on new messages or during generation
-    LaunchedEffect(uiState.messages.size, uiState.generationState) {
-        if (uiState.messages.isNotEmpty()) {
-            listState.animateScrollToItem(uiState.messages.size - 1)
+    // Auto-scroll on new messages; follow streaming only when already near bottom.
+    LaunchedEffect(uiState.messages.size) {
+        val total = listState.layoutInfo.totalItemsCount
+        if (total > 0) {
+            listState.animateScrollToItem(total - 1)
+        }
+    }
+    val streamingTextLength = (uiState.generationState as? GenerationState.Generating)?.partialText?.length ?: 0
+    LaunchedEffect(streamingTextLength) {
+        val total = listState.layoutInfo.totalItemsCount
+        if (total > 0 && isNearBottom && streamingTextLength > 0) {
+            listState.scrollToItem(total - 1)
         }
     }
 
     Scaffold(
         modifier = modifier.fillMaxSize(),
         containerColor = AngiDarkBackground,
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
             TopAppBar(
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -204,7 +232,6 @@ fun ChatScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .imePadding() // Critical: moves entire composer above Android keyboard
         ) {
             // Status bar for generation / preparing states
             AnimatedVisibility(visible = uiState.generationState !is GenerationState.Idle) {
@@ -282,39 +309,66 @@ fun ChatScreen(
             }
 
             // Message List
-            LazyColumn(
-                state = listState,
+            Box(
                 modifier = Modifier
                     .weight(1f)
-                    .fillMaxWidth(),
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
+                    .fillMaxWidth()
             ) {
-                if (uiState.messages.isEmpty()) {
-                    item {
-                        val isLoaded = uiState.inferenceReady
-                        EmptyConversationPlaceholder(
-                            activeModelName = if (isLoaded) uiState.activeModel?.name ?: "Snapdragon 8 Gen 2 Model" else null,
-                            onChipClick = { prompt ->
-                                viewModel.onDraftChanged(prompt)
-                                viewModel.sendMessage()
-                            }
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    if (uiState.messages.isEmpty()) {
+                        item {
+                            val isLoaded = uiState.inferenceReady
+                            EmptyConversationPlaceholder(
+                                activeModelName = if (isLoaded) uiState.activeModel?.name ?: "Snapdragon 8 Gen 2 Model" else null,
+                                onChipClick = { prompt ->
+                                    viewModel.onDraftChanged(prompt)
+                                    viewModel.sendMessage()
+                                }
+                            )
+                        }
+                    }
+
+                    items(uiState.messages, key = { it.id }) { message ->
+                        MessageCard(
+                            message = message,
+                            onShare = { text -> viewModel.shareMessage(text) }
                         )
+                    }
+
+                    // Temporary streaming item
+                    if (uiState.generationState is GenerationState.Generating) {
+                        val gen = uiState.generationState as GenerationState.Generating
+                        item {
+                            StreamingAssistantCard(partialText = gen.partialText)
+                        }
                     }
                 }
 
-                items(uiState.messages, key = { it.id }) { message ->
-                    MessageCard(
-                        message = message,
-                        onShare = { text -> viewModel.shareMessage(text) }
-                    )
-                }
-
-                // Temporary streaming item
-                if (uiState.generationState is GenerationState.Generating) {
-                    val gen = uiState.generationState as GenerationState.Generating
-                    item {
-                        StreamingAssistantCard(partialText = gen.partialText)
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = !isNearBottom && uiState.messages.isNotEmpty(),
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(12.dp)
+                ) {
+                    androidx.compose.material3.SmallFloatingActionButton(
+                        onClick = {
+                            coroutineScope.launch {
+                                val total = listState.layoutInfo.totalItemsCount
+                                if (total > 0) listState.animateScrollToItem(total - 1)
+                            }
+                        },
+                        containerColor = AngiDarkSurfaceElevated,
+                        contentColor = AngiPrimary
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.ArrowDownward,
+                            contentDescription = "Jump to latest"
+                        )
                     }
                 }
             }
@@ -356,12 +410,14 @@ fun MessageCard(
                         .border(1.dp, AngiSecondary.copy(alpha = 0.3f), RoundedCornerShape(topStart = 16.dp, topEnd = 4.dp, bottomStart = 16.dp, bottomEnd = 16.dp))
                         .padding(14.dp)
                 ) {
-                    Text(
-                        text = message.text,
-                        fontSize = 15.sp,
-                        color = AngiTextPrimary,
-                        lineHeight = 22.sp
-                    )
+                    SelectionContainer {
+                        Text(
+                            text = message.text,
+                            fontSize = 15.sp,
+                            color = AngiTextPrimary,
+                            lineHeight = 22.sp
+                        )
+                    }
                 }
             }
         }
@@ -413,12 +469,14 @@ fun MessageCard(
 
                 Spacer(modifier = Modifier.height(6.dp))
 
-                Text(
-                    text = message.text,
-                    fontSize = 15.sp,
-                    color = AngiTextPrimary,
-                    lineHeight = 22.sp
-                )
+                SelectionContainer {
+                    Text(
+                        text = message.text,
+                        fontSize = 15.sp,
+                        color = AngiTextPrimary,
+                        lineHeight = 22.sp
+                    )
+                }
 
                 if (message.toolCall != null) {
                     Spacer(modifier = Modifier.height(8.dp))
@@ -488,13 +546,15 @@ fun MessageCard(
                         )
                     }
                     Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = message.result.output,
-                        fontSize = 12.sp,
-                        fontFamily = FontFamily.Monospace,
-                        color = AngiTextSecondary,
-                        lineHeight = 16.sp
-                    )
+                    SelectionContainer {
+                        Text(
+                            text = message.result.output.let { if (it.length > 4000) it.take(4000) + "\n…(truncated)" else it },
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = AngiTextSecondary,
+                            lineHeight = 16.sp
+                        )
+                    }
                 }
             }
         }
@@ -670,6 +730,13 @@ fun ChatComposer(
     modifier: Modifier = Modifier
 ) {
     val canSend = isModelLoaded && !isGenerating && text.isNotBlank()
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val doSend = {
+        if (canSend) {
+            keyboardController?.hide()
+            onSend()
+        }
+    }
     Row(
         modifier = modifier,
         verticalAlignment = Alignment.CenterVertically
@@ -686,6 +753,8 @@ fun ChatComposer(
                 )
             },
             maxLines = 4,
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+            keyboardActions = KeyboardActions(onSend = { doSend() }),
             modifier = Modifier
                 .weight(1f)
                 .testTag("chat_input_field"),
@@ -722,7 +791,7 @@ fun ChatComposer(
             }
         } else {
             IconButton(
-                onClick = onSend,
+                onClick = { doSend() },
                 enabled = canSend,
                 modifier = Modifier
                     .size(48.dp)
