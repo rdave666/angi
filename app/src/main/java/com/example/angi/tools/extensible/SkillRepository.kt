@@ -34,8 +34,10 @@ class SkillRepository(private val rootDir: File) {
         val fromManifest = loadManifest(errors)
         val fromDirs = loadDirectories(errors)
 
-        // Manifest (imported) skills shadow directory skills with the same id.
-        val merged = (fromDirs + fromManifest).distinctBy { it.id }
+        // Manifest skills shadow directory skills with the same id, so a
+        // Settings disable/update (written to the manifest via upsert)
+        // overrides the directory version of a bundled or dropped-in skill.
+        val merged = (fromManifest + fromDirs).distinctBy { it.id }
         lastErrors = errors
         return merged.sortedBy { it.id }
     }
@@ -181,8 +183,13 @@ class SkillCatalog(private val repository: SkillRepository) {
 
     fun enabledSkills(): List<SkillSpec> = skills().filter { it.enabled }
 
-    /** Instructions block for the prompt, or "" when no skill is active. */
-    fun instructionsBlock(userText: String, skillsEnabled: Boolean): String {
+    /**
+     * Instructions block for the prompt, or "" when no skill is active.
+     * [maxChars] is the caller's remaining prompt allowance in characters:
+     * the whole block (header included) never exceeds it, so skill text can
+     * never crowd out the user's own message from the context window.
+     */
+    fun instructionsBlock(userText: String, skillsEnabled: Boolean, maxChars: Int = MAX_TOTAL_INSTRUCTIONS_CHARS): String {
         if (!skillsEnabled) return ""
         val active = enabledSkills().filter { SkillValidator.isActiveFor(it, userText) }
         if (active.isEmpty()) return ""
@@ -191,25 +198,26 @@ class SkillCatalog(private val repository: SkillRepository) {
         block.append("Skills are user-installed instruction bundles. Follow a skill's instructions ")
         block.append("when relevant, and use its tools (listed with the other tools) for its job. ")
         block.append("Never claim a skill action happened unless a tool result proves it.\n")
-        var remaining = MAX_TOTAL_INSTRUCTIONS_CHARS
+        var remaining = (maxChars.coerceAtMost(MAX_TOTAL_INSTRUCTIONS_CHARS) - block.length).coerceAtLeast(0)
         for (skill in active) {
             if (remaining <= 0) break
-            val body = skill.instructions.take(minOf(MAX_PER_SKILL_CHARS, remaining))
-            remaining -= body.length
-            block.append("\n### Skill: ").append(skill.name).append(" (").append(skill.id).append(")\n")
-            block.append(skill.description).append("\n")
+            val heading = "\n### Skill: ${skill.name} (${skill.id})\n${skill.description}\n"
+            val toolsLine = if (skill.tools.isNotEmpty()) {
+                "Bundled tools: ${skill.tools.joinToString(", ") { it.name }}\n"
+            } else ""
+            val headingCost = heading.length + toolsLine.length
+            if (headingCost > remaining) break
+            val body = skill.instructions.take(minOf(MAX_PER_SKILL_CHARS, remaining - headingCost))
+            remaining -= headingCost + body.length
+            block.append(heading)
             if (body.isNotBlank()) block.append(body).append("\n")
-            if (skill.tools.isNotEmpty()) {
-                block.append("Bundled tools: ")
-                    .append(skill.tools.joinToString(", ") { it.name })
-                    .append("\n")
-            }
+            if (toolsLine.isNotEmpty()) block.append(toolsLine)
         }
         return block.toString().trimEnd()
     }
 
     private companion object {
-        const val MAX_PER_SKILL_CHARS = 4_000
-        const val MAX_TOTAL_INSTRUCTIONS_CHARS = 8_000
+        const val MAX_PER_SKILL_CHARS = 2_000
+        const val MAX_TOTAL_INSTRUCTIONS_CHARS = 4_000
     }
 }

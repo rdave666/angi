@@ -232,10 +232,22 @@ Operate as an agent, not a chatbot that only gives instructions:
                 memoryService?.recall(query, limit = 8)?.entries.orEmpty()
             }.getOrDefault(emptyList())
 
+            // Budget skill instructions against the real prompt ceiling: reserve
+            // a quarter of the ceiling for the current request/history/memories
+            // so skill text can never crowd the user's own message out.
+            val promptCeiling = contextManager?.let {
+                (it.budget.maxTokens - it.budget.reserveForGeneration).coerceAtLeast(0)
+            } ?: settings.contextLength.coerceAtLeast(0)
+            val fixedText = settings.systemPrompt.orEmpty() + "\n\n" + AUTONOMOUS_PROTOCOL +
+                "\n\n" + plan.formatForPrompt()
+            val fixedTokens = contextManager?.estimateTokens(fixedText) ?: (fixedText.length / 4)
+            val skillAllowanceTokens = (promptCeiling - fixedTokens - promptCeiling / 4).coerceAtLeast(0)
+            val skillMaxChars = (skillAllowanceTokens * 3.5).toInt()
             val skillBlock = runCatching {
                 skillCatalog?.instructionsBlock(
                     userText = currentHistory.filterIsInstance<Message.User>().lastOrNull()?.text.orEmpty(),
-                    skillsEnabled = settings.isSkillsEnabled
+                    skillsEnabled = settings.isSkillsEnabled,
+                    maxChars = skillMaxChars
                 ).orEmpty()
             }.getOrDefault("")
             val baseSystem = listOf(settings.systemPrompt.orEmpty(), AUTONOMOUS_PROTOCOL, skillBlock)

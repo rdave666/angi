@@ -215,6 +215,13 @@ class ToolRegistry {
                 if (existing.origin == ToolOrigin.BUILTIN || origin == ToolOrigin.BUILTIN) return false
                 return false // CUSTOM vs SKILL collision: first source wins, truthfully.
             }
+            if (existing != null && origin == ToolOrigin.SKILL &&
+                existing.ownerSkillId != ownerSkillId
+            ) {
+                // Two skills bundling the same tool name: first owner wins; a
+                // later skill must not silently steal the earlier skill's tool.
+                return false
+            }
             tools[entry.name] = entry
             publishLocked()
             return true

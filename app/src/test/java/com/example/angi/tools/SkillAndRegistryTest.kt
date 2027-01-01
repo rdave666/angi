@@ -277,4 +277,48 @@ class SkillAndRegistryTest {
         assertNull(registry.getRegistered("repo_lookup"))
         assertEquals(emptyList<String>(), provider.skillToolNames("repo_helper"))
     }
+
+    // ---- Codex review regressions (PR #12) ----
+
+    @Test
+    fun `a different skill cannot steal another skill's tool registration`() {
+        val registry = ToolRegistry()
+        assertTrue(registry.register(dummy("repo_lookup"), ToolOrigin.SKILL, ownerSkillId = "repo_helper"))
+        // Same owner may update.
+        assertTrue(registry.register(dummy("repo_lookup"), ToolOrigin.SKILL, ownerSkillId = "repo_helper"))
+        // A different skill bundling the same name loses; first owner keeps it.
+        assertFalse(registry.register(dummy("repo_lookup"), ToolOrigin.SKILL, ownerSkillId = "other_skill"))
+        assertEquals("repo_helper", registry.getRegistered("repo_lookup")!!.ownerSkillId)
+    }
+
+    @Test
+    fun `manifest disable override wins over directory skill`() {
+        val root = tempRoot("override")
+        val dir = File(root, "bundled_skill").apply { mkdirs() }
+        File(dir, "SKILL.md").writeText("# Bundled\nBundled instructions.\n")
+        val repo = SkillRepository(root)
+        assertTrue(repo.load().single().enabled)
+        // Settings disable writes a manifest override via upsert (as setSkillEnabled does).
+        val loaded = repo.load().single()
+        assertTrue(repo.upsert(loaded.copy(enabled = false)).isSuccess)
+        assertFalse(repo.load().single().enabled)
+        root.deleteRecursively()
+    }
+
+    @Test
+    fun `catalog block never exceeds the caller's char budget`() {
+        val root = tempRoot("budget")
+        val repo = SkillRepository(root)
+        repo.save(
+            listOf(
+                skill(id = "big_one", keywords = emptyList(), alwaysActive = true)
+                    .copy(instructions = "x".repeat(3_000)),
+                skill(id = "big_two", keywords = emptyList(), alwaysActive = true)
+                    .copy(instructions = "y".repeat(3_000))
+            )
+        )
+        val block = SkillCatalog(repo).instructionsBlock("hi", skillsEnabled = true, maxChars = 600)
+        assertTrue(block.length <= 600)
+        root.deleteRecursively()
+    }
 }

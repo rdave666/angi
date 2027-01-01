@@ -262,10 +262,16 @@ class AngiApp : Application() {
         }
     }
 
-    /** Copies bundled asset skills into filesDir/skills on first run (never overwrites). */
+    /**
+     * Copies bundled asset skills into filesDir/skills on first run (never overwrites).
+     * A marker file records that seeding already happened, so a bundled skill the
+     * user explicitly deletes in Settings is not resurrected on the next start.
+     */
     private fun seedBundledSkills() {
         runCatching {
             val root = File(filesDir, "skills")
+            val marker = File(root, ".bundled-assets-seeded-v1")
+            if (marker.exists()) return@runCatching
             val bundledIds = assets.list("skills")?.toList().orEmpty()
             for (id in bundledIds) {
                 val destDir = File(root, id)
@@ -279,6 +285,8 @@ class AngiApp : Application() {
                     }
                 }
             }
+            root.mkdirs()
+            marker.writeText("seeded\n")
         }.onFailure { android.util.Log.w("AngiApp", "Bundled skill seeding skipped: ${it.message}") }
     }
 
