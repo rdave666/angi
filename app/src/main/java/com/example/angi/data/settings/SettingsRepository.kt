@@ -76,7 +76,7 @@ class SettingsRepository(
     val settings: StateFlow<AngiSettings> = _settings.asStateFlow()
 
     private fun loadSettings(): AngiSettings {
-        return AngiSettings(
+        val loaded = AngiSettings(
             computeUnit = runCatching {
                 ComputeUnit.valueOf(prefs.getString("compute_unit", ComputeUnit.NPU.name)!!)
             }.getOrDefault(ComputeUnit.NPU),
@@ -134,6 +134,41 @@ class SettingsRepository(
             kaliAuthorizationGrantedAt = prefs.getLong("kali_auth_granted_at", 0L),
             kaliAuthorizationAcknowledged = prefs.getBoolean("kali_auth_acknowledged", false)
         )
+        return migrateLegacyPerToolFlags(loaded)
+    }
+
+    /**
+     * One-time migration: pre-registry builds stored per-tool on/off for
+     * web_fetch/share_text/device_info/open_url in dedicated flags, and no
+     * Settings switch exists for them, while the registry now uses the
+     * persisted opt-out set. Fold false legacy flags into the opt-out set
+     * and reset the old gates so the registry toggle stays authoritative
+     * (previously such a tool could never be re-enabled). Flags that still
+     * have live Settings switches (Linux/Android groups) are left untouched.
+     */
+    private fun migrateLegacyPerToolFlags(loaded: AngiSettings): AngiSettings {
+        if (prefs.getBoolean("tools_legacy_migrated_v1", false)) return loaded
+        val migrated = loaded.copy(
+            isWebFetchEnabled = true,
+            isShareEnabled = true,
+            isDeviceInfoEnabled = true,
+            isOpenUrlEnabled = true,
+            disabledToolNames = loaded.disabledToolNames.toMutableSet().apply {
+                if (!loaded.isWebFetchEnabled) add("web_fetch")
+                if (!loaded.isShareEnabled) add("share_text")
+                if (!loaded.isDeviceInfoEnabled) add("device_info")
+                if (!loaded.isOpenUrlEnabled) add("open_url")
+            }
+        )
+        prefs.edit()
+            .putBoolean("tools_legacy_migrated_v1", true)
+            .putBoolean("tool_web_fetch", true)
+            .putBoolean("tool_share_text", true)
+            .putBoolean("tool_device_info", true)
+            .putBoolean("tool_open_url", true)
+            .putStringSet("tools_disabled", migrated.disabledToolNames)
+            .apply()
+        return migrated
     }
 
     fun kaliAuthorization(): KaliAuthorization? {
@@ -301,7 +336,19 @@ class SettingsRepository(
         val current = _settings.value
         val disabled = current.disabledToolNames.toMutableSet()
         if (enabled) disabled.remove(toolName) else disabled.add(toolName)
-        if (disabled == current.disabledToolNames) return
-        updateSettings(current.copy(disabledToolNames = disabled))
+        var updated = current.copy(disabledToolNames = disabled)
+        if (enabled) {
+            // Self-heal the four migrated legacy gates: enabling here must win
+            // even if a stale false flag survived from a pre-registry build.
+            updated = when (toolName) {
+                "web_fetch" -> updated.copy(isWebFetchEnabled = true)
+                "share_text" -> updated.copy(isShareEnabled = true)
+                "device_info" -> updated.copy(isDeviceInfoEnabled = true)
+                "open_url" -> updated.copy(isOpenUrlEnabled = true)
+                else -> updated
+            }
+        }
+        if (updated == current) return
+        updateSettings(updated)
     }
 }

@@ -123,6 +123,30 @@ class CapabilityRegistryPolicyTest {
     }
 
     @Test
+    fun `legacy per-tool flag false migrates into opt-out set and registry can re-enable`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        // Simulate a pre-registry install: web_fetch disabled via its old flag.
+        context.getSharedPreferences("angi_settings", Context.MODE_PRIVATE).edit()
+            .putBoolean("tool_web_fetch", false)
+            .remove("tools_disabled")
+            .putBoolean("tools_legacy_migrated_v1", false)
+            .commit()
+        val repo = SettingsRepository(context)
+        try {
+            assertFalse(repo.isToolEnabled("web_fetch")) // migrated into opt-out set
+            assertTrue(repo.settings.value.isWebFetchEnabled) // legacy gate reset
+            repo.setToolEnabled("web_fetch", true)
+            assertTrue(repo.isToolEnabled("web_fetch"))
+            repo.setToolEnabled("web_fetch", false)
+            assertFalse(repo.isToolEnabled("web_fetch"))
+        } finally {
+            repo.updateSettings(
+                repo.settings.value.copy(isWebFetchEnabled = true, disabledToolNames = emptySet())
+            )
+        }
+    }
+
+    @Test
     fun `builtin android-system group switch still gates its tools`() {
         val (repo, registry) = boundRepo()
         registry.register(
