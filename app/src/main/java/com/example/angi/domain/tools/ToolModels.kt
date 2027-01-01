@@ -1,5 +1,8 @@
 package com.example.angi.domain.tools
 
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
 data class ToolDefinition(
     val name: String,
     val description: String,
@@ -134,10 +137,34 @@ data class ToolExecutionContext(
     val conversationId: String
 )
 
+/**
+ * A tool implementation must override at least one [execute] overload.
+ * Overriding the one-argument overload is the simple route (context ignored);
+ * tools that need the conversation-scoped context override the two-argument
+ * overload (the way LinuxExecTool and dynamic tools do). The default
+ * implementations delegate to each other, so overriding the two-argument
+ * overload alone works when callers use it (ToolExecutor always does).
+ */
 interface AngiTool {
     val definition: ToolDefinition
     suspend fun execute(arguments: Map<String, Any?>): ToolResult = execute(arguments, ToolExecutionContext("default"))
     suspend fun execute(arguments: Map<String, Any?>, context: ToolExecutionContext): ToolResult = execute(arguments)
+}
+
+/** Where a registered tool came from. Drives capability policy and UI labelling. */
+enum class ToolOrigin { BUILTIN, CUSTOM, SKILL }
+
+/** Coarse capability group a built-in tool belongs to (master switches in Settings). */
+enum class CapabilityGroup { CORE, LINUX, ANDROID_SYSTEM, ANDROID_FILES }
+
+data class RegisteredTool(
+    val tool: AngiTool,
+    val origin: ToolOrigin = ToolOrigin.BUILTIN,
+    val group: CapabilityGroup = CapabilityGroup.CORE,
+    val ownerSkillId: String? = null
+) {
+    val definition: ToolDefinition get() = tool.definition
+    val name: String get() = tool.definition.name
 }
 
 interface CapabilityPolicy {
@@ -146,25 +173,97 @@ interface CapabilityPolicy {
     fun setToolEnabled(toolName: String, enabled: Boolean)
 }
 
+/**
+ * Single source of truth for every executable capability: built-in Android/Linux
+ * tools, user-imported custom tools, and tools bundled by skills.
+ *
+ * Thread-safe: all reads return immutable snapshots taken under the lock, and
+ * [toolsFlow] emits a fresh snapshot on every mutation so UI stays live.
+ *
+ * Conflict rule: a CUSTOM or SKILL tool may never shadow a BUILTIN tool of the
+ * same name (returns false, existing entry kept). Same-origin re-registration
+ * replaces (dynamic-tool updates); cross-origin CUSTOM<->SKILL replacement is
+ * also refused so two user sources cannot silently steal each other's name.
+ */
 class ToolRegistry {
-    private val tools = mutableMapOf<String, AngiTool>()
+    private val lock = Any()
+    private val tools = LinkedHashMap<String, RegisteredTool>()
 
-    @Synchronized
+    private val _toolsFlow = kotlinx.coroutines.flow.MutableStateFlow<List<RegisteredTool>>(emptyList())
+    /** Live snapshot of all registered tools, sorted by name. */
+    val toolsFlow: kotlinx.coroutines.flow.StateFlow<List<RegisteredTool>> = _toolsFlow.asStateFlow()
+
     fun register(tool: AngiTool) {
-        tools[tool.definition.name] = tool
+        register(tool, ToolOrigin.BUILTIN, CapabilityGroup.CORE, null)
     }
 
-    @Synchronized
+    /**
+     * Registers [tool]. Returns false (and keeps the existing entry) when a
+     * built-in would be shadowed by a non-built-in, or when CUSTOM and SKILL
+     * tools collide. Returns true when registered/replaced.
+     */
+    fun register(
+        tool: AngiTool,
+        origin: ToolOrigin,
+        group: CapabilityGroup = CapabilityGroup.CORE,
+        ownerSkillId: String? = null
+    ): Boolean {
+        val entry = RegisteredTool(tool, origin, group, ownerSkillId)
+        synchronized(lock) {
+            val existing = tools[entry.name]
+            if (existing != null && existing.origin != origin) {
+                if (existing.origin == ToolOrigin.BUILTIN || origin == ToolOrigin.BUILTIN) return false
+                return false // CUSTOM vs SKILL collision: first source wins, truthfully.
+            }
+            if (existing != null && origin == ToolOrigin.SKILL &&
+                existing.ownerSkillId != ownerSkillId
+            ) {
+                // Two skills bundling the same tool name: first owner wins; a
+                // later skill must not silently steal the earlier skill's tool.
+                return false
+            }
+            tools[entry.name] = entry
+            publishLocked()
+            return true
+        }
+    }
+
     fun unregister(name: String) {
-        tools.remove(name)
+        synchronized(lock) {
+            if (tools.remove(name) != null) publishLocked()
+        }
     }
 
-    @Synchronized
-    fun getTool(name: String): AngiTool? = tools[name]
+    /** Removes only if the registered origin (and skill owner, when given) matches. */
+    fun unregister(name: String, origin: ToolOrigin, ownerSkillId: String? = null): Boolean {
+        synchronized(lock) {
+            val existing = tools[name] ?: return false
+            if (existing.origin != origin) return false
+            if (ownerSkillId != null && existing.ownerSkillId != ownerSkillId) return false
+            tools.remove(name)
+            publishLocked()
+            return true
+        }
+    }
 
-    fun getAllDefinitions(): List<ToolDefinition> = tools.values.map { it.definition }
+    fun getTool(name: String): AngiTool? = synchronized(lock) { tools[name]?.tool }
 
-    fun getAllTools(): List<AngiTool> = tools.values.toList()
+    fun getRegistered(name: String): RegisteredTool? = synchronized(lock) { tools[name] }
+
+    fun contains(name: String): Boolean = synchronized(lock) { tools.containsKey(name) }
+
+    /** Immutable snapshot sorted by tool name (deterministic prompt/UI order). */
+    fun snapshot(): List<RegisteredTool> = synchronized(lock) {
+        tools.values.sortedBy { it.name }
+    }
+
+    fun getAllDefinitions(): List<ToolDefinition> = snapshot().map { it.definition }
+
+    fun getAllTools(): List<AngiTool> = snapshot().map { it.tool }
+
+    private fun publishLocked() {
+        _toolsFlow.value = tools.values.sortedBy { it.name }
+    }
 }
 
 class ToolExecutor(

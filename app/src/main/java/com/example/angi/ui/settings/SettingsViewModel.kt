@@ -56,7 +56,57 @@ class SettingsViewModel : ViewModel() {
     private val _customToolsRevision = MutableStateFlow(0)
     val customToolsRevision: StateFlow<Int> = _customToolsRevision.asStateFlow()
 
+    private val _skillsRevision = MutableStateFlow(0)
+    val skillsRevision: StateFlow<Int> = _skillsRevision.asStateFlow()
+
     fun customTools() = AngiApp.instance.customToolRepository.load()
+
+    fun skills() = AngiApp.instance.skillRepository.load()
+
+    fun importSkill(skillJson: String) {
+        if (skillJson.isBlank()) {
+            _agentActionMessage.value = "Paste a skill JSON manifest first."
+            return
+        }
+        AngiApp.instance.skillRepository.importManifest(skillJson)
+            .onSuccess { specs ->
+                AngiApp.instance.syncSkills()
+                _skillsRevision.value++
+                _agentActionMessage.value = "Imported ${specs.size} skill(s): ${specs.joinToString { it.id }}"
+            }
+            .onFailure {
+                _agentActionMessage.value = "Skill rejected: ${it.message}"
+            }
+    }
+
+    fun setSkillEnabled(skillId: String, enabled: Boolean) {
+        val repo = AngiApp.instance.skillRepository
+        val current = repo.load().firstOrNull { it.id == skillId }
+        if (current == null) {
+            _agentActionMessage.value = "Skill '$skillId' not found."
+            return
+        }
+        repo.upsert(current.copy(enabled = enabled))
+            .onSuccess {
+                AngiApp.instance.syncSkills()
+                _skillsRevision.value++
+                _agentActionMessage.value = "Skill '$skillId' ${if (enabled) "enabled" else "disabled"}."
+            }
+            .onFailure {
+                _agentActionMessage.value = "Could not update skill '$skillId': ${it.message}"
+            }
+    }
+
+    fun deleteSkill(skillId: String) {
+        val removed = AngiApp.instance.skillRepository.delete(skillId)
+        AngiApp.instance.syncSkills()
+        _skillsRevision.value++
+        _agentActionMessage.value = if (removed) {
+            "Removed skill '$skillId'."
+        } else {
+            "Skill '$skillId' not found."
+        }
+    }
 
     fun importCustomTools(manifestJson: String) {
         AngiApp.instance.customToolRepository.importManifest(manifestJson)

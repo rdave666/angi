@@ -66,10 +66,13 @@ fun AgentCapabilitiesSettings(
     val isKaliInstalling by viewModel.isKaliToolkitInstalling.collectAsState()
     val customRevision by viewModel.customToolsRevision.collectAsState()
     val customTools = remember(customRevision) { viewModel.customTools() }
+    val skillsRevision by viewModel.skillsRevision.collectAsState()
+    val skills = remember(skillsRevision) { viewModel.skills() }
     val clipboard = LocalClipboardManager.current
 
     var newMemory by remember { mutableStateOf("") }
     var manifestJson by remember { mutableStateOf("") }
+    var skillJson by remember { mutableStateOf("") }
     var kaliScope by remember { mutableStateOf(settings.kaliAuthorizationScope) }
 
     Card(
@@ -218,6 +221,77 @@ fun AgentCapabilitiesSettings(
                     )
                     IconButton(onClick = { viewModel.deleteCustomTool(tool.name) }) {
                         Icon(Icons.Default.Delete, contentDescription = "Delete custom tool", tint = AngiTextTertiary)
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+            Text("Skills", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = AngiTextPrimary)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text("Enable skills", fontSize = 13.sp, color = AngiTextPrimary)
+                Switch(
+                    checked = settings.isSkillsEnabled,
+                    onCheckedChange = { viewModel.updateSettings(settings.copy(isSkillsEnabled = it)) }
+                )
+            }
+            Text(
+                "A skill bundles instructions (optionally keyword-triggered) with its own tools. " +
+                    "Drop a folder containing SKILL.md (and optional tools.json) into filesDir/skills, " +
+                    "or import skill JSON here. Bundled tools obey the same policy as custom tools.",
+                fontSize = 11.sp,
+                color = AngiTextTertiary
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            OutlinedTextField(
+                value = skillJson,
+                onValueChange = { skillJson = it },
+                label = { Text("Import skill JSON ({\"skills\":[...]})") },
+                modifier = Modifier.fillMaxWidth(),
+                maxLines = 4
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = { viewModel.importSkill(skillJson); skillJson = "" },
+                    modifier = Modifier.testTag("import_skill_button")
+                ) {
+                    Icon(Icons.Default.Extension, contentDescription = null)
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Import skill", fontSize = 12.sp)
+                }
+                OutlinedButton(
+                    onClick = { clipboard.setText(AnnotatedString(AngiApp.instance.skillRepository.exportManifest())) }
+                ) { Text("Export skills", fontSize = 12.sp) }
+            }
+            skills.forEach { skill ->
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            skill.name,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = AngiTextPrimary
+                        )
+                        Text(
+                            "${skill.id} · ${skill.description.take(90)}" +
+                                if (skill.tools.isNotEmpty()) " · tools: ${skill.tools.joinToString { it.name }}" else "",
+                            fontSize = 10.sp,
+                            color = AngiTextSecondary
+                        )
+                    }
+                    Switch(
+                        checked = skill.enabled,
+                        onCheckedChange = { enabled -> viewModel.setSkillEnabled(skill.id, enabled) },
+                        modifier = Modifier.testTag("toggle_skill_${skill.id}")
+                    )
+                    IconButton(onClick = { viewModel.deleteSkill(skill.id) }) {
+                        Icon(Icons.Default.Delete, contentDescription = "Delete skill", tint = AngiTextTertiary)
                     }
                 }
             }

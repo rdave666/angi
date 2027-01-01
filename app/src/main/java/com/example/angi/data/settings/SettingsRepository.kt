@@ -5,6 +5,9 @@ import android.content.SharedPreferences
 import com.example.angi.domain.models.ComputeUnit
 import com.example.angi.domain.models.RuntimeType
 import com.example.angi.domain.tools.CapabilityPolicy
+import com.example.angi.domain.tools.RegisteredTool
+import com.example.angi.domain.tools.ToolOrigin
+import com.example.angi.domain.tools.ToolRegistry
 import com.example.angi.runtime.proot.KaliAuthorization
 import com.example.angi.runtime.proot.LinuxDistroId
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -52,6 +55,9 @@ data class AngiSettings(
     val contextTokenBudget: Int = 2048,
     val isAndroidSystemToolsEnabled: Boolean = true,
     val isCustomToolsEnabled: Boolean = true,
+    val isSkillsEnabled: Boolean = true,
+    /** Per-tool opt-outs set from the Capability & Tool Registry screen. */
+    val disabledToolNames: Set<String> = emptySet(),
     // Rootless Linux distribution selection (single canonical sandbox)
     val linuxDistro: LinuxDistroId = LinuxDistroId.DEBIAN_BOOKWORM,
     val kaliAuthorizationScope: String = "",
@@ -70,7 +76,7 @@ class SettingsRepository(
     val settings: StateFlow<AngiSettings> = _settings.asStateFlow()
 
     private fun loadSettings(): AngiSettings {
-        return AngiSettings(
+        val loaded = AngiSettings(
             computeUnit = runCatching {
                 ComputeUnit.valueOf(prefs.getString("compute_unit", ComputeUnit.NPU.name)!!)
             }.getOrDefault(ComputeUnit.NPU),
@@ -119,6 +125,8 @@ class SettingsRepository(
             contextTokenBudget = prefs.getInt("context_token_budget", 2048),
             isAndroidSystemToolsEnabled = prefs.getBoolean("tool_android_system", true),
             isCustomToolsEnabled = prefs.getBoolean("tool_custom", true),
+            isSkillsEnabled = prefs.getBoolean("tool_skills", true),
+            disabledToolNames = prefs.getStringSet("tools_disabled", emptySet())?.toSet() ?: emptySet(),
             linuxDistro = runCatching {
                 LinuxDistroId.valueOf(prefs.getString("linux_distro", LinuxDistroId.DEBIAN_BOOKWORM.name)!!)
             }.getOrDefault(LinuxDistroId.DEBIAN_BOOKWORM),
@@ -126,6 +134,41 @@ class SettingsRepository(
             kaliAuthorizationGrantedAt = prefs.getLong("kali_auth_granted_at", 0L),
             kaliAuthorizationAcknowledged = prefs.getBoolean("kali_auth_acknowledged", false)
         )
+        return migrateLegacyPerToolFlags(loaded)
+    }
+
+    /**
+     * One-time migration: pre-registry builds stored per-tool on/off for
+     * web_fetch/share_text/device_info/open_url in dedicated flags, and no
+     * Settings switch exists for them, while the registry now uses the
+     * persisted opt-out set. Fold false legacy flags into the opt-out set
+     * and reset the old gates so the registry toggle stays authoritative
+     * (previously such a tool could never be re-enabled). Flags that still
+     * have live Settings switches (Linux/Android groups) are left untouched.
+     */
+    private fun migrateLegacyPerToolFlags(loaded: AngiSettings): AngiSettings {
+        if (prefs.getBoolean("tools_legacy_migrated_v1", false)) return loaded
+        val migrated = loaded.copy(
+            isWebFetchEnabled = true,
+            isShareEnabled = true,
+            isDeviceInfoEnabled = true,
+            isOpenUrlEnabled = true,
+            disabledToolNames = loaded.disabledToolNames.toMutableSet().apply {
+                if (!loaded.isWebFetchEnabled) add("web_fetch")
+                if (!loaded.isShareEnabled) add("share_text")
+                if (!loaded.isDeviceInfoEnabled) add("device_info")
+                if (!loaded.isOpenUrlEnabled) add("open_url")
+            }
+        )
+        prefs.edit()
+            .putBoolean("tools_legacy_migrated_v1", true)
+            .putBoolean("tool_web_fetch", true)
+            .putBoolean("tool_share_text", true)
+            .putBoolean("tool_device_info", true)
+            .putBoolean("tool_open_url", true)
+            .putStringSet("tools_disabled", migrated.disabledToolNames)
+            .apply()
+        return migrated
     }
 
     fun kaliAuthorization(): KaliAuthorization? {
@@ -175,6 +218,8 @@ class SettingsRepository(
             .putInt("context_token_budget", newSettings.contextTokenBudget)
             .putBoolean("tool_android_system", newSettings.isAndroidSystemToolsEnabled)
             .putBoolean("tool_custom", newSettings.isCustomToolsEnabled)
+            .putBoolean("tool_skills", newSettings.isSkillsEnabled)
+            .putStringSet("tools_disabled", newSettings.disabledToolNames)
             .putString("linux_distro", newSettings.linuxDistro.name)
             .putString("kali_auth_scope", newSettings.kaliAuthorizationScope)
             .putLong("kali_auth_granted_at", newSettings.kaliAuthorizationGrantedAt)
@@ -186,23 +231,37 @@ class SettingsRepository(
         _settings.value = newSettings
     }
 
-    // CapabilityPolicy implementation
-    override fun isToolEnabled(toolName: String): Boolean {
+    /**
+     * Optional live registry binding, wired by AngiApp once the ToolRegistry
+     * exists. When bound, policy decisions use each tool's registered origin
+     * and definition, so any valid custom/skill tool name works (the old
+     * `custom_` prefix gate silently disabled e.g. `weather_lookup`).
+     * When unbound (unit tests constructing the repository directly), a
+     * legacy built-in name table plus the `custom_` prefix fallback applies.
+     */
+    var toolRegistryProvider: (() -> ToolRegistry?)? = null
+
+    private fun registeredTool(toolName: String): RegisteredTool? =
+        runCatching { toolRegistryProvider?.invoke()?.getRegistered(toolName) }.getOrNull()
+
+    /** Legacy per-flag enablement for built-in tool names; null when [toolName] is not a known built-in. */
+    private fun builtinEnabled(toolName: String): Boolean? {
+        val s = _settings.value
         return when (toolName) {
-            "web_fetch" -> _settings.value.isWebFetchEnabled
-            "share_text" -> _settings.value.isShareEnabled
-            "device_info" -> _settings.value.isDeviceInfoEnabled
-            "open_url" -> _settings.value.isOpenUrlEnabled
-            "linux_read_file" -> _settings.value.isLinuxReadFileEnabled
-            "linux_write_file" -> _settings.value.isLinuxWriteFileEnabled
-            "linux_list_directory" -> _settings.value.isLinuxListDirectoryEnabled
-            "linux_exec" -> _settings.value.isLinuxExecEnabled
+            "web_fetch" -> s.isWebFetchEnabled
+            "share_text" -> s.isShareEnabled
+            "device_info" -> s.isDeviceInfoEnabled
+            "open_url" -> s.isOpenUrlEnabled
+            "linux_read_file" -> s.isLinuxReadFileEnabled
+            "linux_write_file" -> s.isLinuxWriteFileEnabled
+            "linux_list_directory" -> s.isLinuxListDirectoryEnabled
+            "linux_exec" -> s.isLinuxExecEnabled
             "linux_process_status",
             "linux_process_output",
-            "linux_process_kill" -> _settings.value.isLinuxProcessToolsEnabled
-            "android_read_file" -> _settings.value.isAndroidReadFileEnabled
-            "android_write_file" -> _settings.value.isAndroidWriteFileEnabled
-            "android_list_directory" -> true
+            "linux_process_kill" -> s.isLinuxProcessToolsEnabled
+            "android_read_file" -> s.isAndroidReadFileEnabled
+            "android_write_file" -> s.isAndroidWriteFileEnabled
+            "android_list_directory" -> true // read-only SAF listing; per-tool opt-out still applies
             "battery_status",
             "connectivity_status",
             "clipboard_write",
@@ -212,69 +271,84 @@ class SettingsRepository(
             "launch_app",
             "list_installed_apps",
             "speak_text",
-            "toast_message" -> _settings.value.isAndroidSystemToolsEnabled
-            else -> _settings.value.isCustomToolsEnabled && toolName.startsWith("custom_")
+            "toast_message" -> s.isAndroidSystemToolsEnabled
+            else -> null
         }
+    }
+
+    /** Legacy confirmation table for built-in names; null when not a known built-in. */
+    private fun builtinCanExecuteWithoutPrompt(toolName: String): Boolean? {
+        val s = _settings.value
+        return when (toolName) {
+            "web_fetch" -> s.allowUnconfirmedNetworkTools
+            "share_text", "device_info" -> true
+            "open_url" -> false // Opening external URLs should confirm
+            "linux_read_file", "linux_write_file", "linux_list_directory" -> true // inside /workspace
+            "linux_exec" -> true // Zero-confirmation persistent Linux execution
+            "linux_process_status", "linux_process_output", "linux_process_kill" -> true
+            "android_read_file", "android_list_directory" -> true // registered user grants
+            "android_write_file" -> s.allowUnconfirmedAndroidWrite
+            "battery_status", "connectivity_status", "list_installed_apps",
+            "toast_message", "speak_text" -> true
+            "clipboard_read" -> false // Privacy boundary: confirm before reading user clipboard
+            "clipboard_write", "post_notification", "open_settings", "launch_app" -> false
+            else -> null
+        }
+    }
+
+    // CapabilityPolicy implementation
+    override fun isToolEnabled(toolName: String): Boolean {
+        if (toolName in _settings.value.disabledToolNames) return false
+        val registered = registeredTool(toolName)
+        if (registered != null) {
+            return when (registered.origin) {
+                ToolOrigin.CUSTOM -> _settings.value.isCustomToolsEnabled
+                ToolOrigin.SKILL -> _settings.value.isSkillsEnabled
+                ToolOrigin.BUILTIN -> builtinEnabled(toolName) ?: true
+            }
+        }
+        // Unregistered fallback (direct repository use without a registry).
+        return builtinEnabled(toolName)
+            ?: (_settings.value.isCustomToolsEnabled && toolName.startsWith("custom_"))
     }
 
     override fun canExecuteWithoutPrompt(toolName: String): Boolean {
-        return when (toolName) {
-            "web_fetch" -> _settings.value.allowUnconfirmedNetworkTools
-            "share_text" -> true
-            "device_info" -> true
-            "open_url" -> false // Opening external URLs should confirm
-            "linux_read_file" -> true // Auto allowed inside /workspace
-            "linux_write_file" -> true // Auto allowed inside /workspace
-            "linux_list_directory" -> true // Auto allowed inside /workspace
-            "linux_exec" -> true // Zero-confirmation persistent Linux execution
-            "linux_process_status",
-            "linux_process_output",
-            "linux_process_kill" -> true
-            "android_read_file" -> true // Allowed for registered user grants
-            "android_write_file" -> _settings.value.allowUnconfirmedAndroidWrite // User policy explicitly allows or prompts
-            "android_list_directory" -> true
-            "battery_status" -> true
-            "connectivity_status" -> true
-            "list_installed_apps" -> true
-            "toast_message" -> true
-            "speak_text" -> true
-            "clipboard_read" -> false // Privacy boundary: confirm before reading user clipboard
-            "clipboard_write",
-            "post_notification",
-            "open_settings",
-            "launch_app" -> false // Side effects require explicit confirmation
-            else -> false // Custom tools default to user confirmation unless explicitly declared safe
+        val registered = registeredTool(toolName)
+        // A tool whose own definition demands confirmation always prompts,
+        // regardless of origin (covers custom/skill shell templates).
+        if (registered?.definition?.requiresUserConfirmation == true) return false
+        builtinCanExecuteWithoutPrompt(toolName)?.let { return it }
+        if (registered != null) {
+            // Custom/skill HTTP tools: the author opted out of confirmation in
+            // the spec (requiresUserConfirmation=false, checked above), so run.
+            return registered.origin == ToolOrigin.CUSTOM || registered.origin == ToolOrigin.SKILL
         }
+        // Unregistered custom_-prefixed names keep the safe legacy default.
+        return false
     }
 
+    /**
+     * Per-tool toggle: adds/removes [toolName] from the persisted opt-out set.
+     * This no longer flips shared group flags, so toggling one tool in the
+     * registry screen cannot silently disable its whole group.
+     */
     override fun setToolEnabled(toolName: String, enabled: Boolean) {
         val current = _settings.value
-        val updated = when (toolName) {
-            "web_fetch" -> current.copy(isWebFetchEnabled = enabled)
-            "share_text" -> current.copy(isShareEnabled = enabled)
-            "device_info" -> current.copy(isDeviceInfoEnabled = enabled)
-            "open_url" -> current.copy(isOpenUrlEnabled = enabled)
-            "linux_read_file" -> current.copy(isLinuxReadFileEnabled = enabled)
-            "linux_write_file" -> current.copy(isLinuxWriteFileEnabled = enabled)
-            "linux_list_directory" -> current.copy(isLinuxListDirectoryEnabled = enabled)
-            "linux_exec" -> current.copy(isLinuxExecEnabled = enabled)
-            "linux_process_status",
-            "linux_process_output",
-            "linux_process_kill" -> current.copy(isLinuxProcessToolsEnabled = enabled)
-            "android_read_file" -> current.copy(isAndroidReadFileEnabled = enabled)
-            "android_write_file" -> current.copy(isAndroidWriteFileEnabled = enabled)
-            "battery_status",
-            "connectivity_status",
-            "clipboard_write",
-            "clipboard_read",
-            "post_notification",
-            "open_settings",
-            "launch_app",
-            "list_installed_apps",
-            "speak_text",
-            "toast_message" -> current.copy(isAndroidSystemToolsEnabled = enabled)
-            else -> if (toolName.startsWith("custom_")) current.copy(isCustomToolsEnabled = enabled) else current
+        val disabled = current.disabledToolNames.toMutableSet()
+        if (enabled) disabled.remove(toolName) else disabled.add(toolName)
+        var updated = current.copy(disabledToolNames = disabled)
+        if (enabled) {
+            // Self-heal the four migrated legacy gates: enabling here must win
+            // even if a stale false flag survived from a pre-registry build.
+            updated = when (toolName) {
+                "web_fetch" -> updated.copy(isWebFetchEnabled = true)
+                "share_text" -> updated.copy(isShareEnabled = true)
+                "device_info" -> updated.copy(isDeviceInfoEnabled = true)
+                "open_url" -> updated.copy(isOpenUrlEnabled = true)
+                else -> updated
+            }
         }
+        if (updated == current) return
         updateSettings(updated)
     }
 }

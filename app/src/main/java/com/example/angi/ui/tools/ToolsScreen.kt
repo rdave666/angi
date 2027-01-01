@@ -215,6 +215,26 @@ fun ToolCard(
                             fontSize = 11.sp,
                             color = AngiTextSecondary
                         )
+                        Text(
+                            text = buildString {
+                                append("Origin: ")
+                                append(
+                                    when (item.origin) {
+                                        com.example.angi.domain.tools.ToolOrigin.BUILTIN -> "Built-in"
+                                        com.example.angi.domain.tools.ToolOrigin.CUSTOM -> "Custom tool"
+                                        com.example.angi.domain.tools.ToolOrigin.SKILL ->
+                                            "Skill${item.ownerSkillId?.let { " · $it" }.orEmpty()}"
+                                    }
+                                )
+                                if (item.requiresConfirmation) {
+                                    append(" · asks before running")
+                                } else {
+                                    append(" · runs without asking")
+                                }
+                            },
+                            fontSize = 11.sp,
+                            color = AngiTextTertiary
+                        )
                     }
                 }
 
