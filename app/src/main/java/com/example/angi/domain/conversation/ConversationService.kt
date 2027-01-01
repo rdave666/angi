@@ -22,6 +22,7 @@ import com.example.angi.domain.tools.ToolCall
 import com.example.angi.domain.tools.ToolExecutor
 import com.example.angi.domain.tools.ToolExecutionContext
 import com.example.angi.domain.tools.ToolRegistry
+import com.example.angi.tools.extensible.SkillCatalog
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -51,6 +52,7 @@ class ConversationService(
     private val memoryService: MemoryService? = null,
     private val contextManager: ContextManager? = null,
     private val agentPlanner: AgentPlanner = AgentPlanner(),
+    private val skillCatalog: SkillCatalog? = null,
     private val scope: CoroutineScope = CoroutineScope(Dispatchers.Default)
 ) {
 
@@ -230,7 +232,13 @@ Operate as an agent, not a chatbot that only gives instructions:
                 memoryService?.recall(query, limit = 8)?.entries.orEmpty()
             }.getOrDefault(emptyList())
 
-            val baseSystem = listOf(settings.systemPrompt.orEmpty(), AUTONOMOUS_PROTOCOL)
+            val skillBlock = runCatching {
+                skillCatalog?.instructionsBlock(
+                    userText = currentHistory.filterIsInstance<Message.User>().lastOrNull()?.text.orEmpty(),
+                    skillsEnabled = settings.isSkillsEnabled
+                ).orEmpty()
+            }.getOrDefault("")
+            val baseSystem = listOf(settings.systemPrompt.orEmpty(), AUTONOMOUS_PROTOCOL, skillBlock)
                 .filter { it.isNotBlank() }.joinToString("\n\n")
             val effectiveSystem = if (contextManager != null) {
                 contextManager.buildSystemPrompt(baseSystem, recalledMemories, plan.formatForPrompt(), toolNames.toList())

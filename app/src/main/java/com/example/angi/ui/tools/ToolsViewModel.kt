@@ -3,16 +3,22 @@ package com.example.angi.ui.tools
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.AngiApp
+import com.example.angi.domain.tools.RegisteredTool
 import com.example.angi.domain.tools.ToolDefinition
 import com.example.angi.domain.tools.ToolExecutor
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 
 data class ToolItemState(
     val definition: ToolDefinition,
-    val isEnabled: Boolean
+    val isEnabled: Boolean,
+    val origin: com.example.angi.domain.tools.ToolOrigin = com.example.angi.domain.tools.ToolOrigin.BUILTIN,
+    val ownerSkillId: String? = null,
+    val requiresConfirmation: Boolean = false,
+    val canExecuteWithoutPrompt: Boolean = true
 )
 
 data class ToolsUiState(
@@ -30,17 +36,30 @@ class ToolsViewModel : ViewModel() {
     val uiState: StateFlow<ToolsUiState> = _uiState.asStateFlow()
 
     init {
-        refreshTools()
+        // Live registry: custom/skill tools appear here the moment they are
+        // synced, and per-tool toggles reflect persisted policy immediately.
+        viewModelScope.launch {
+            combine(toolRegistry.toolsFlow, settingsRepo.settings) { registered, _ -> registered }
+                .collect { registered ->
+                    _uiState.value = _uiState.value.copy(tools = registered.map { it.toItemState() })
+                }
+        }
     }
 
+    private fun RegisteredTool.toItemState(): ToolItemState = ToolItemState(
+        definition = definition,
+        isEnabled = settingsRepo.isToolEnabled(definition.name),
+        origin = origin,
+        ownerSkillId = ownerSkillId,
+        requiresConfirmation = definition.requiresUserConfirmation ||
+            !settingsRepo.canExecuteWithoutPrompt(definition.name),
+        canExecuteWithoutPrompt = settingsRepo.canExecuteWithoutPrompt(definition.name)
+    )
+
     fun refreshTools() {
-        val tools = toolRegistry.getAllDefinitions().map { def ->
-            ToolItemState(
-                definition = def,
-                isEnabled = settingsRepo.isToolEnabled(def.name)
-            )
-        }
-        _uiState.value = _uiState.value.copy(tools = tools)
+        _uiState.value = _uiState.value.copy(
+            tools = toolRegistry.snapshot().map { it.toItemState() }
+        )
     }
 
     fun toggleTool(name: String, enabled: Boolean) {
@@ -48,19 +67,47 @@ class ToolsViewModel : ViewModel() {
         refreshTools()
     }
 
+    /**
+     * Diagnostic execution. The person tapped "Test", so that tap is the
+     * confirmation: the run is executed with confirmed=true (confirmation-
+     * gated tools previously always failed here) using harmless sample
+     * arguments generated from the declared parameters.
+     */
     fun testTool(name: String) {
+        val definition = toolRegistry.getRegistered(name)?.definition
         viewModelScope.launch {
             _uiState.value = _uiState.value.copy(testOutput = "Executing $name...")
-            val result = when (name) {
-                "device_info" -> toolExecutor.execute("device_info", emptyMap<String, Any?>())
-                "share_text" -> toolExecutor.execute("share_text", mapOf<String, Any?>("text" to "Diagnostic test message from ANGI Tool Panel."))
-                "web_fetch" -> toolExecutor.execute("web_fetch", mapOf<String, Any?>("url" to "https://httpbin.org/status/200"))
-                "open_url" -> toolExecutor.execute("open_url", mapOf<String, Any?>("url" to "https://qualcomm.com"))
-                else -> toolExecutor.execute(name, emptyMap<String, Any?>())
-            }
-            _uiState.value = _uiState.value.copy(
-                testOutput = if (result.isSuccess) "Success:\n${result.output}" else "Failed:\n${result.error ?: result.output}"
+            val result = toolExecutor.execute(
+                toolName = name,
+                arguments = sampleArguments(definition),
+                confirmed = true
             )
+            _uiState.value = _uiState.value.copy(
+                testOutput = if (result.isSuccess) {
+                    "Success:\n${result.output}"
+                } else {
+                    "Failed (${result.error ?: "error"}):\n${result.output}"
+                }
+            )
+        }
+    }
+
+    private fun sampleArguments(definition: ToolDefinition?): Map<String, Any?> {
+        if (definition == null) return emptyMap()
+        return definition.requiredParameters.associateWith { param ->
+            val type = definition.parameters[param]?.type?.lowercase().orEmpty()
+            when {
+                type == "integer" || type == "int" -> 1
+                type == "number" || type == "float" || type == "double" -> 1.0
+                type == "boolean" || type == "bool" -> true
+                param.contains("url", ignoreCase = true) -> "https://example.com"
+                param == "text" || param.contains("message", ignoreCase = true) ||
+                    param.contains("content", ignoreCase = true) -> "ANGI diagnostic test message."
+                param.contains("path", ignoreCase = true) || param == "file" || param == "filename" ->
+                    "/workspace/angi_diagnostic_test.txt"
+                param.contains("package", ignoreCase = true) -> "com.example.angi"
+                else -> "angi-diagnostic-test"
+            }
         }
     }
 }

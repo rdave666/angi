@@ -1,0 +1,19 @@
+[
+  {
+    "name": "github_repo_lookup",
+    "description": "Fetch public metadata for one GitHub repository (owner/repo) from the GitHub API: description, language, stars, forks, open issues, default branch and license.",
+    "kind": "HTTP_REQUEST",
+    "parameters": {
+      "owner": { "type": "string", "description": "GitHub user or organization name, e.g. facebook" },
+      "repo": { "type": "string", "description": "Repository name, e.g. react" }
+    },
+    "requiredParameters": ["owner", "repo"],
+    "urlTemplate": "https://api.github.com/repos/{owner}/{repo}",
+    "method": "GET",
+    "allowedHosts": ["api.github.com"],
+    "commandTemplate": null,
+    "requiresUserConfirmation": false,
+    "timeoutSeconds": 20,
+    "enabled": true
+  }
+]

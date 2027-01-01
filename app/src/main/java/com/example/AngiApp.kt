@@ -35,6 +35,8 @@ import com.example.angi.tools.android.ToastTool
 import com.example.angi.tools.android.AndroidWriteFileTool
 import com.example.angi.tools.extensible.CustomToolRepository
 import com.example.angi.tools.extensible.DynamicToolProvider
+import com.example.angi.tools.extensible.SkillCatalog
+import com.example.angi.tools.extensible.SkillRepository
 import com.example.angi.tools.impl.DeviceInfoTool
 import com.example.angi.tools.impl.OpenUrlTool
 import com.example.angi.tools.impl.ShareTextTool
@@ -81,6 +83,12 @@ class AngiApp : Application() {
         private set
 
     lateinit var dynamicToolProvider: DynamicToolProvider
+        private set
+
+    lateinit var skillRepository: SkillRepository
+        private set
+
+    lateinit var skillCatalog: SkillCatalog
         private set
 
     lateinit var toolExecutor: ToolExecutor
@@ -196,6 +204,15 @@ class AngiApp : Application() {
         )
         dynamicToolProvider.syncInto(toolRegistry)
 
+        // Custom skills: user-installed instruction bundles + bundled tools.
+        skillRepository = SkillRepository(File(filesDir, "skills"))
+        seedBundledSkills()
+        skillCatalog = SkillCatalog(skillRepository)
+        syncSkills()
+        // Bind the live registry so capability policy sees each tool's origin
+        // and definition (any valid custom/skill tool name is then honoured).
+        settingsRepository.toolRegistryProvider = { toolRegistry }
+
         toolExecutor = ToolExecutor(toolRegistry, settingsRepository)
         inferenceEngine = GenieXInferenceEngine(applicationContext)
         externalInferenceEngine = OpenAiCompatibleInferenceEngine(settingsRepository)
@@ -209,7 +226,8 @@ class AngiApp : Application() {
             toolRegistry = toolRegistry,
             toolExecutor = toolExecutor,
             memoryService = memoryService,
-            contextManager = contextManager
+            contextManager = contextManager,
+            skillCatalog = skillCatalog
         )
 
         CoroutineScope(Dispatchers.IO).launch {
@@ -223,6 +241,45 @@ class AngiApp : Application() {
         if (settingsRepository.settings.value.isApiServerEnabled) {
             com.example.angi.api.OpenAiApiService.start(this)
         }
+    }
+
+    /**
+     * Re-registers bundled tools for every currently installed skill.
+     * Disabled/deleted skills lose their tools; enabled skills gain theirs.
+     * Called at startup and after any skill import/toggle/delete.
+     */
+    fun syncSkills() {
+        val skills = skillRepository.load()
+        val liveIds = skills.filter { it.enabled }.map { it.id }.toSet()
+        // Remove tools of skills that no longer exist or are disabled.
+        for (skillId in dynamicToolProvider.skillOwnerIdsSnapshot()) {
+            if (skillId !in liveIds) dynamicToolProvider.removeSkillTools(toolRegistry, skillId)
+        }
+        for (skill in skills) {
+            if (skill.enabled) {
+                dynamicToolProvider.syncSkillInto(toolRegistry, skill.id, skill.registerableTools)
+            }
+        }
+    }
+
+    /** Copies bundled asset skills into filesDir/skills on first run (never overwrites). */
+    private fun seedBundledSkills() {
+        runCatching {
+            val root = File(filesDir, "skills")
+            val bundledIds = assets.list("skills")?.toList().orEmpty()
+            for (id in bundledIds) {
+                val destDir = File(root, id)
+                if (destDir.exists()) continue
+                destDir.mkdirs()
+                for (assetPath in assets.list("skills/$id").orEmpty()) {
+                    assets.open("skills/$id/$assetPath").use { input ->
+                        File(destDir, assetPath).outputStream().use { output ->
+                            input.copyTo(output)
+                        }
+                    }
+                }
+            }
+        }.onFailure { android.util.Log.w("AngiApp", "Bundled skill seeding skipped: ${it.message}") }
     }
 
     private fun startNativeLogForwarder() {

@@ -1,8 +1,16 @@
 # ANGI — Current System State
 
 **Current App Version**: `0.2.12` (build auto from CI run number on main)
-**Current branch**: `main` (only branch)
-**Last Updated**: 2026-12-30
+**Current branch**: `daex/goal-capability-tool-registry-tools` (PR to `main` pending)
+**Last Updated**: 2027-01-01
+
+## Capability & tool registry + custom skills (this branch, not device-verified)
+
+- `ToolRegistry` is now thread-safe, sorted-snapshot and origin-aware (`BUILTIN`/`CUSTOM`/`SKILL`, skill-owner guarded); custom/skill tools cannot shadow built-ins and a live `toolsFlow` drives the Tools screen.
+- Capability policy uses the registered origin/definition (bound in `AngiApp`): any valid custom tool name works (the old `custom_` prefix gate silently disabled e.g. `weather_lookup`), per-tool toggles persist as opt-outs instead of flipping whole groups, and tools whose definition demands confirmation always prompt.
+- Custom skills: `SkillSpec`/`SkillValidator`/`SkillRepository`/`SkillCatalog` — JSON import (`{"skills":[...]}`) or dropped-in `filesDir/skills/<id>/SKILL.md` (+ optional `tools.json`); instructions enter the system prompt keyword/`alwaysActive`-gated with size bounds, bundled tools register as `SKILL`-origin through the same validation/host-allowlist/policy path. Bundled example: `github_repo_explorer` (seeded from assets on first run).
+- Settings exposes a skills master switch plus per-skill import/export/enable/delete; corrupt manifests now report errors instead of silently dropping entries.
+- Verified locally: full `:app:testDebugUnitTest` green and `:app:assembleDebug` succeeded (APK contains `assets/skills/github_repo_explorer/`). GitHub `build-apk.yml` (tests + lint + APK artifact) is the release check for this PR; physical S23 verification still pending.
 
 
 ## Build 26 (in progress) — Kali rootfs image selection fix

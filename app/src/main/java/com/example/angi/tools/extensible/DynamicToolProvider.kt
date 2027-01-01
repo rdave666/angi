@@ -4,6 +4,7 @@ import com.example.angi.domain.tools.AngiTool
 import com.example.angi.domain.tools.ToolCategory
 import com.example.angi.domain.tools.ToolDefinition
 import com.example.angi.domain.tools.ToolExecutionContext
+import com.example.angi.domain.tools.ToolOrigin
 import com.example.angi.domain.tools.ToolRegistry
 import com.example.angi.domain.tools.ToolResult
 import com.example.angi.domain.tools.validateToolArguments
@@ -36,7 +37,10 @@ class DynamicToolProvider(
 ) {
     private val registeredDynamicNames = LinkedHashSet<String>()
 
-    /** Registers/updates enabled valid specs and removes stale dynamic tools. */
+    /** Tool name -> owning skill id, for tools registered via [syncSkillInto]. */
+    private val skillManagedNames = LinkedHashMap<String, String>()
+
+    /** Registers/updates enabled valid custom specs and removes stale dynamic tools. */
     @Synchronized
     fun syncInto(registry: ToolRegistry): List<String> {
         val active = repository.load()
@@ -48,18 +52,68 @@ class DynamicToolProvider(
         }
         registeredDynamicNames.clear()
         for (spec in active) {
-            registry.register(DynamicTool(spec))
-            registeredDynamicNames.add(spec.name)
+            if (registry.register(DynamicTool(spec), ToolOrigin.CUSTOM)) {
+                registeredDynamicNames.add(spec.name)
+            }
         }
         return registeredDynamicNames.sorted()
     }
 
+    @Synchronized
     fun registeredDynamicNames(): List<String> = registeredDynamicNames.sorted()
 
     private fun removeDynamicTool(registry: ToolRegistry, name: String) {
-        if (registry.getTool(name) !is DynamicTool) return
-        registry.unregister(name)
+        // Origin-guarded: never remove a built-in or skill tool that happens
+        // to share the name.
+        registry.unregister(name, ToolOrigin.CUSTOM)
     }
+
+    /**
+     * Registers/updates the bundled tools of one skill (origin SKILL, owned by
+     * [skillId]) and removes that skill's stale tools. A skill whose tools
+     * collide with a built-in or custom tool loses those names (registry
+     * conflict rule) but keeps the rest.
+     */
+    @Synchronized
+    fun syncSkillInto(registry: ToolRegistry, skillId: String, specs: List<CustomToolSpec>): List<String> {
+        val active = specs
+            .filter { it.enabled && CustomToolValidator.validate(it) == null }
+            .distinctBy { it.name }
+        val desired = active.map { it.name }.toSet()
+        val stale = skillManagedNames.entries
+            .filter { entry -> entry.value == skillId && entry.key !in desired }
+            .map { entry -> entry.key }
+        for (name in stale) {
+            registry.unregister(name, ToolOrigin.SKILL, skillId)
+            skillManagedNames.remove(name)
+        }
+        val registered = mutableListOf<String>()
+        for (spec in active) {
+            if (registry.register(DynamicTool(spec), ToolOrigin.SKILL, ownerSkillId = skillId)) {
+                skillManagedNames[spec.name] = skillId
+                registered += spec.name
+            }
+        }
+        return registered.sorted()
+    }
+
+    /** Removes every tool owned by [skillId] (skill disabled or deleted). */
+    @Synchronized
+    fun removeSkillTools(registry: ToolRegistry, skillId: String) {
+        val owned = skillManagedNames.entries.filter { (_, owner) -> owner == skillId }.map { it.key }
+        for (name in owned) {
+            registry.unregister(name, ToolOrigin.SKILL, skillId)
+            skillManagedNames.remove(name)
+        }
+    }
+
+    @Synchronized
+    fun skillToolNames(skillId: String): List<String> =
+        skillManagedNames.entries.filter { (_, owner) -> owner == skillId }.map { it.key }.sorted()
+
+    /** Snapshot of skill ids that currently own at least one registered tool. */
+    @Synchronized
+    fun skillOwnerIdsSnapshot(): Set<String> = skillManagedNames.values.toSet()
 
     private inner class DynamicTool(private val spec: CustomToolSpec) : AngiTool {
         override val definition: ToolDefinition = ToolDefinition(
@@ -162,9 +216,11 @@ class DynamicToolProvider(
                 ?: return failure("INVALID_ARGUMENTS", "Failed to render shell command for '${spec.name}'")
             val bridge = shellBridge
                 ?: return failure("SHELL_BRIDGE_UNAVAILABLE", "Shell bridge unavailable")
-            return runCatching { bridge(command, execContext) }
+            val result = runCatching { bridge(command, execContext) }
                 .getOrElse { e -> failure("SHELL_BRIDGE_ERROR", "Shell bridge failed: ${e.localizedMessage}") }
-                ?: failure("SHELL_BRIDGE_UNAVAILABLE", "Shell bridge unavailable")
+                ?: return failure("SHELL_BRIDGE_UNAVAILABLE", "Shell bridge unavailable")
+            // Normalize identity: bridges must not leak a placeholder call/tool name.
+            return result.copy(callId = definition.name, toolName = definition.name)
         }
 
         private fun failure(error: String, output: String): ToolResult = ToolResult(

@@ -288,7 +288,8 @@ object CustomToolValidator {
         }
     }
 
-    private fun writeJson(value: Any?): String = when (value) {
+    /** Shared with SkillValidator (same package/module): minimal JSON writer. */
+    internal fun writeJson(value: Any?): String = when (value) {
         null -> "null"
         is String -> quoteJson(value)
         is Boolean -> value.toString()
@@ -300,7 +301,7 @@ object CustomToolValidator {
         else -> quoteJson(value.toString())
     }
 
-    private fun quoteJson(raw: String): String = buildString {
+    internal fun quoteJson(raw: String): String = buildString {
         append('"')
         for (ch in raw) {
             when (ch) {
@@ -321,7 +322,7 @@ object CustomToolValidator {
     }
 
     /** Minimal recursive-descent JSON parser (pure Kotlin, no Android runtime dependency). */
-    private class JsonParser(private val input: String) {
+    internal class JsonParser(private val input: String) {
         private var pos = 0
 
         fun parse(): Any? {
