@@ -125,8 +125,10 @@ class ToolsViewModel : ViewModel() {
         } else {
             null
         }
+        // Unique per run for SAF writes: a fixed name could overwrite a
+        // pre-existing user file with that name in the granted folder.
         val samplePath = if (toolName.startsWith("android_")) {
-            "angi_diagnostic_test.txt"
+            "angi_diagnostic_test_" + java.util.UUID.randomUUID().toString().take(8) + ".txt"
         } else {
             "/workspace/angi_diagnostic_test.txt"
         }
