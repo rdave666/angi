@@ -1,7 +1,6 @@
 package com.example.angi.ui.diagnostics
 
 import android.app.Activity
-import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -56,7 +55,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -82,20 +80,17 @@ fun DiagnosticsScreen(
     modifier: Modifier = Modifier
 ) {
     val uiState by viewModel.uiState.collectAsState()
-    val context = LocalContext.current
     var confirmDeleteDebian by remember { mutableStateOf(false) }
 
     val safFolderLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
     ) { uri ->
         if (uri != null) {
-            try {
-                val takeFlags: Int = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-                context.contentResolver.takePersistableUriPermission(uri, takeFlags)
-            } catch (_: Throwable) {}
+            // No takePersistableUriPermission here: the registry owns taking
+            // (with READ fallback + persisted read-back) and revoking grants.
             val folderName = uri.lastPathSegment?.substringAfterLast(':')?.substringAfterLast('/') ?: "documents"
             val sanitizedId = folderName.lowercase().replace(Regex("[^a-z0-9_]"), "_").take(24).ifEmpty { "folder" }
-            val uniqueResourceId = "${sanitizedId}_${System.currentTimeMillis() % 10000}"
+            val uniqueResourceId = "${sanitizedId}_${java.util.UUID.randomUUID()}"
             viewModel.registerSafResource(
                 treeUri = uri,
                 resourceId = uniqueResourceId,

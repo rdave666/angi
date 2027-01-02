@@ -10,14 +10,38 @@ import com.example.angi.domain.saf.SafCapability
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 
 class DefaultAndroidSharedResourceRegistry(
-    private val context: Context
+    private val context: Context,
+    // Seam for tests: real defaults delegate to ContentResolver. A fake
+    // provider can simulate READ-only grants / no persistable grant.
+    private val takePersistableUriPermission: (Uri, Int) -> Unit = { uri, flags ->
+        context.contentResolver.takePersistableUriPermission(uri, flags)
+    },
+    private val releasePersistableUriPermission: (Uri, Int) -> Unit = { uri, flags ->
+        context.contentResolver.releasePersistableUriPermission(uri, flags)
+    },
+    private val persistedFlagsFor: (Uri) -> Int = { uri ->
+        context.contentResolver.persistedUriPermissions.firstOrNull { it.uri == uri }?.let { perm ->
+            var flags = 0
+            if (perm.isReadPermission) flags = flags or Intent.FLAG_GRANT_READ_URI_PERMISSION
+            if (perm.isWritePermission) flags = flags or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            flags
+        } ?: 0
+    }
 ) : AndroidSharedResourceRegistry {
 
     private val prefs: SharedPreferences = context.getSharedPreferences("angi_saf_resources", Context.MODE_PRIVATE)
+    private val mutex = Mutex()
+    // Flags actually persisted at registration, keyed by resourceId. Persisted
+    // alongside the resources JSON so revoke releases exactly what was taken,
+    // even after process death. Legacy entries without the field fall back to
+    // flags derived from their stored capability.
+    private val grantedFlagsByResourceId = mutableMapOf<String, Int>()
     private val _resourcesFlow = MutableStateFlow<List<AndroidSharedResource>>(loadFromPrefs())
 
     override fun getResources(): Flow<List<AndroidSharedResource>> = _resourcesFlow.asStateFlow()
@@ -29,40 +53,95 @@ class DefaultAndroidSharedResourceRegistry(
     }
 
     override suspend fun register(resource: AndroidSharedResource) {
-        // Verify and take persistable permission if not already retained
-        val uri = Uri.parse(resource.treeUriString)
-        try {
-            val takeFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-            context.contentResolver.takePersistableUriPermission(uri, takeFlags)
-        } catch (_: Throwable) {
-            // Might already be retained or fail on non-tree uri; continue
-        }
+        mutex.withLock {
+            val uri = Uri.parse(resource.treeUriString)
+            val current = _resourcesFlow.value
 
-        val current = _resourcesFlow.value.toMutableList()
-        val index = current.indexOfFirst { it.resourceId == resource.resourceId }
-        if (index >= 0) {
-            current[index] = resource
-        } else {
-            current.add(resource)
+            // Dedupe by tree URI: granting the same folder twice (even under a
+            // new generated id) keeps the existing entry untouched.
+            val byTreeUri = current.firstOrNull { it.treeUriString == resource.treeUriString }
+            if (byTreeUri != null && byTreeUri.resourceId != resource.resourceId) {
+                return@withLock
+            }
+
+            // Re-registering the same id replaces its grant: release the old
+            // URI with exactly the flags recorded for it, before taking new ones.
+            val byId = current.firstOrNull { it.resourceId == resource.resourceId }
+            if (byId != null) {
+                releaseRecorded(byId)
+                grantedFlagsByResourceId.remove(byId.resourceId)
+            }
+
+            val readWrite = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            runCatching { takePersistableUriPermission(uri, readWrite) }
+            var persistedFlags = runCatching { persistedFlagsFor(uri) }.getOrDefault(0)
+            if (persistedFlags == 0) {
+                // Provider offered no read/write grant: fall back to READ.
+                runCatching { takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+                persistedFlags = runCatching { persistedFlagsFor(uri) }.getOrDefault(0)
+            }
+            if (persistedFlags == 0) {
+                // Nothing actually persisted: abort instead of storing a
+                // capability the system never granted. If this replaced an
+                // old entry (already released above), drop that stale entry.
+                if (byId != null) {
+                    val pruned = _resourcesFlow.value.filter { it.resourceId != byId.resourceId }
+                    saveToPrefs(pruned)
+                    _resourcesFlow.value = pruned
+                }
+                throw IllegalStateException(
+                    "SAF grant for '${resource.displayName}' could not be persisted " +
+                        "(no read or write permission was retained by the system); not registered."
+                )
+            }
+
+            val hasRead = persistedFlags and Intent.FLAG_GRANT_READ_URI_PERMISSION != 0
+            val hasWrite = persistedFlags and Intent.FLAG_GRANT_WRITE_URI_PERMISSION != 0
+            val derived = when {
+                hasRead && hasWrite -> SafCapability.READ_WRITE
+                hasWrite -> SafCapability.WRITE
+                else -> SafCapability.READ
+            }
+            val stored = resource.copy(capability = derived)
+            grantedFlagsByResourceId[stored.resourceId] = persistedFlags
+
+            val next = _resourcesFlow.value.toMutableList()
+            val index = next.indexOfFirst { it.resourceId == stored.resourceId }
+            if (index >= 0) {
+                next[index] = stored
+            } else {
+                next.add(stored)
+            }
+            saveToPrefs(next)
+            _resourcesFlow.value = next
         }
-        saveToPrefs(current)
-        _resourcesFlow.value = current
     }
 
     override suspend fun unregister(resourceId: String) {
-        val target = _resourcesFlow.value.find { it.resourceId == resourceId }
-        if (target != null) {
-            try {
-                val uri = Uri.parse(target.treeUriString)
-                val releaseFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-                context.contentResolver.releasePersistableUriPermission(uri, releaseFlags)
-            } catch (_: Throwable) {
-                // Ignore if already released or system error
-            }
+        mutex.withLock {
+            val target = _resourcesFlow.value.find { it.resourceId == resourceId } ?: return@withLock
+            releaseRecorded(target)
+            grantedFlagsByResourceId.remove(target.resourceId)
+            val next = _resourcesFlow.value.filter { it.resourceId != resourceId }
+            saveToPrefs(next)
+            _resourcesFlow.value = next
         }
-        val current = _resourcesFlow.value.filter { it.resourceId != resourceId }
-        saveToPrefs(current)
-        _resourcesFlow.value = current
+    }
+
+    private fun releaseRecorded(target: AndroidSharedResource) {
+        val flags = grantedFlagsByResourceId[target.resourceId] ?: flagsForCapability(target.capability)
+        if (flags == 0) return
+        runCatching {
+            releasePersistableUriPermission(Uri.parse(target.treeUriString), flags)
+        }
+        // Ignore failures: already released or system error (entry removal proceeds).
+    }
+
+    private fun flagsForCapability(capability: SafCapability): Int = when (capability) {
+        SafCapability.READ -> Intent.FLAG_GRANT_READ_URI_PERMISSION
+        SafCapability.WRITE -> Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        SafCapability.READ_WRITE ->
+            Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
     }
 
     private fun loadFromPrefs(): List<AndroidSharedResource> {
@@ -72,17 +151,20 @@ class DefaultAndroidSharedResourceRegistry(
             val list = mutableListOf<AndroidSharedResource>()
             for (i in 0 until array.length()) {
                 val obj = array.getJSONObject(i)
-                list.add(
-                    AndroidSharedResource(
-                        resourceId = obj.getString("resourceId"),
-                        displayName = obj.getString("displayName"),
-                        treeUriString = obj.getString("treeUriString"),
-                        capability = runCatching {
-                            SafCapability.valueOf(obj.getString("capability"))
-                        }.getOrDefault(SafCapability.READ_WRITE),
-                        grantedTimestamp = obj.optLong("grantedTimestamp", System.currentTimeMillis())
-                    )
+                val capability = runCatching {
+                    SafCapability.valueOf(obj.getString("capability"))
+                }.getOrDefault(SafCapability.READ_WRITE)
+                val resource = AndroidSharedResource(
+                    resourceId = obj.getString("resourceId"),
+                    displayName = obj.getString("displayName"),
+                    treeUriString = obj.getString("treeUriString"),
+                    capability = capability,
+                    grantedTimestamp = obj.optLong("grantedTimestamp", System.currentTimeMillis())
                 )
+                list.add(resource)
+                val recorded = obj.optInt("grantedFlags", 0)
+                grantedFlagsByResourceId[resource.resourceId] =
+                    if (recorded != 0) recorded else flagsForCapability(capability)
             }
             list
         }.getOrDefault(emptyList())
@@ -97,9 +179,15 @@ class DefaultAndroidSharedResourceRegistry(
                 put("treeUriString", item.treeUriString)
                 put("capability", item.capability.name)
                 put("grantedTimestamp", item.grantedTimestamp)
+                put(
+                    "grantedFlags",
+                    grantedFlagsByResourceId[item.resourceId] ?: flagsForCapability(item.capability)
+                )
             }
             array.put(obj)
         }
-        prefs.edit().putString("resources_json", array.toString()).apply()
+        // Small JSON: commit synchronously so a following process death cannot
+        // resurrect a revoked/replaced entry from a stale in-memory prefs copy.
+        prefs.edit().putString("resources_json", array.toString()).commit()
     }
 }
