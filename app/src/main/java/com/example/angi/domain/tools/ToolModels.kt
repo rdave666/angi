@@ -1,7 +1,12 @@
 package com.example.angi.domain.tools
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONArray
+import org.json.JSONObject
 
 data class ToolDefinition(
     val name: String,
@@ -45,6 +50,52 @@ data class ToolValidationResult(
     val sanitizedArguments: Map<String, Any?> = emptyMap()
 )
 
+private const val MAX_COMPOSITE_NODES = 1_000
+private const val MAX_COMPOSITE_DEPTH = 8
+private const val MAX_COMPOSITE_CHARS = 500_000
+
+/** True when a Map/Iterable/Array value recursively exceeds node, depth or text-size caps. */
+private fun compositeExceedsCaps(value: Any?, depth: Int = 0, budget: IntArray = intArrayOf(0, 0)): Boolean {
+    if (depth > MAX_COMPOSITE_DEPTH) return true
+    budget[0]++
+    if (budget[0] > MAX_COMPOSITE_NODES) return true
+    return when (value) {
+        null -> false
+        is String -> {
+            budget[1] += value.length
+            budget[1] > MAX_COMPOSITE_CHARS
+        }
+        is Map<*, *> -> value.entries.any { (k, v) ->
+            budget[1] += k.toString().length
+            compositeExceedsCaps(v, depth + 1, budget)
+        }
+        is Iterable<*> -> value.any { compositeExceedsCaps(it, depth + 1, budget) }
+        is Array<*> -> value.any { compositeExceedsCaps(it, depth + 1, budget) }
+        else -> false
+    }
+}
+
+private fun isComposite(value: Any?): Boolean =
+    value is Map<*, *> || value is Iterable<*> || value is Array<*>
+
+/** Real JSON writer for tool arguments: preserves numbers/booleans/null and nested objects/arrays. */
+fun argumentsToJsonObject(arguments: Map<String, Any?>): JSONObject {
+    val obj = JSONObject()
+    arguments.forEach { (key, value) -> obj.put(key, argumentToJsonValue(value)) }
+    return obj
+}
+
+fun argumentToJsonValue(value: Any?): Any = when (value) {
+    null -> JSONObject.NULL
+    is Map<*, *> -> JSONObject().apply {
+        value.forEach { (k, v) -> if (k != null) put(k.toString(), argumentToJsonValue(v)) }
+    }
+    is Iterable<*> -> JSONArray().apply { value.forEach { put(argumentToJsonValue(it)) } }
+    is Array<*> -> JSONArray().apply { value.forEach { put(argumentToJsonValue(it)) } }
+    is Number, is Boolean, is String -> value
+    else -> value.toString()
+}
+
 fun validateToolArguments(definition: ToolDefinition, arguments: Map<String, Any?>): ToolValidationResult {
     // 1. Check required parameters
     for (required in definition.requiredParameters) {
@@ -78,6 +129,13 @@ fun validateToolArguments(definition: ToolDefinition, arguments: Map<String, Any
 
         when (paramDef.type.lowercase()) {
             "string" -> {
+                // Never coerce a Map/collection to its toString() text for a string parameter.
+                if (isComposite(value)) {
+                    return ToolValidationResult(
+                        isValid = false,
+                        error = "Parameter '$key' must be a string, got ${value.javaClass.simpleName}"
+                    )
+                }
                 val str = value.toString()
                 if (str.length > 500_000) {
                     return ToolValidationResult(
@@ -124,7 +182,35 @@ fun validateToolArguments(definition: ToolDefinition, arguments: Map<String, Any
                     }
                 }
             }
+            "object", "array", "json" -> {
+                val expectedArray = paramDef.type.equals("array", ignoreCase = true)
+                if (expectedArray && !(value is Iterable<*> || value is Array<*>)) {
+                    return ToolValidationResult(
+                        isValid = false,
+                        error = "Parameter '$key' must be an array"
+                    )
+                }
+                if (!expectedArray && paramDef.type.equals("object", ignoreCase = true) && value !is Map<*, *>) {
+                    return ToolValidationResult(
+                        isValid = false,
+                        error = "Parameter '$key' must be an object"
+                    )
+                }
+                if (compositeExceedsCaps(value)) {
+                    return ToolValidationResult(
+                        isValid = false,
+                        error = "Parameter '$key' exceeds maximum size/depth limits"
+                    )
+                }
+                sanitized[key] = value
+            }
             else -> {
+                if (isComposite(value) && compositeExceedsCaps(value)) {
+                    return ToolValidationResult(
+                        isValid = false,
+                        error = "Parameter '$key' exceeds maximum size/depth limits"
+                    )
+                }
                 sanitized[key] = value
             }
         }
@@ -270,15 +356,32 @@ class ToolExecutor(
     private val registry: ToolRegistry,
     private val policy: CapabilityPolicy
 ) {
+    /**
+     * [callId] is optional for compatibility: callers that know the model's
+     * tool_call id (ConversationService) should pass it so every return path —
+     * including validation/confirmation/policy failures and successful results
+     * whose tool used a placeholder id — is stamped with it. Default keeps the
+     * legacy toolName stamp. CancellationException is never swallowed into a
+     * ToolResult; it propagates so the owning generation actually stops.
+     * Follow-up (runtime agent): ConversationService call sites pass
+     * `callId = toolCall.id` / `pending.toolCallId` and can drop their `.copy`.
+     */
     suspend fun execute(
         toolName: String,
         arguments: Map<String, Any?>,
         confirmed: Boolean = false,
-        context: ToolExecutionContext = ToolExecutionContext("default")
+        context: ToolExecutionContext = ToolExecutionContext("default"),
+        callId: String? = null
     ): ToolResult {
+        val effectiveCallId = callId?.takeIf { it.isNotBlank() } ?: toolName
+        fun stamp(result: ToolResult): ToolResult =
+            if (callId.isNullOrBlank()) result else result.copy(callId = effectiveCallId)
+
+        currentCoroutineContext().ensureActive()
+
         // Step 1: Does tool exist?
         val tool = registry.getTool(toolName) ?: return ToolResult(
-            callId = toolName,
+            callId = effectiveCallId,
             toolName = toolName,
             isSuccess = false,
             output = "Tool '$toolName' not registered in ANGI.",
@@ -288,7 +391,7 @@ class ToolExecutor(
         // Step 2: Is tool enabled by policy?
         if (!policy.isToolEnabled(toolName)) {
             return ToolResult(
-                callId = toolName,
+                callId = effectiveCallId,
                 toolName = toolName,
                 isSuccess = false,
                 output = "Tool '$toolName' is disabled by ANGI capability policy.",
@@ -300,7 +403,7 @@ class ToolExecutor(
         val validation = validateToolArguments(tool.definition, arguments)
         if (!validation.isValid) {
             return ToolResult(
-                callId = toolName,
+                callId = effectiveCallId,
                 toolName = toolName,
                 isSuccess = false,
                 output = "Argument validation failed for '$toolName': ${validation.error}",
@@ -312,7 +415,7 @@ class ToolExecutor(
         val confirmationRequired = tool.definition.requiresUserConfirmation || !policy.canExecuteWithoutPrompt(toolName)
         if (confirmationRequired && !confirmed) {
             return ToolResult(
-                callId = toolName,
+                callId = effectiveCallId,
                 toolName = toolName,
                 isSuccess = false,
                 output = "Tool '$toolName' requires user confirmation before execution.",
@@ -322,11 +425,13 @@ class ToolExecutor(
         }
 
         // Step 5: Execute tool
-        return runCatching {
-            tool.execute(validation.sanitizedArguments, context)
-        }.getOrElse { e ->
+        return try {
+            stamp(tool.execute(validation.sanitizedArguments, context))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
             ToolResult(
-                callId = toolName,
+                callId = effectiveCallId,
                 toolName = toolName,
                 isSuccess = false,
                 output = "Error executing tool '$toolName': ${e.localizedMessage}",

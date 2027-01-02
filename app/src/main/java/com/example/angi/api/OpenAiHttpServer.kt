@@ -187,6 +187,8 @@ class OpenAiHttpServer(
                     sendError(outputStream, 404, "Not Found", "not_found", "The requested endpoint does not exist: $path")
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             if (e !is SocketException) {
                 Log.w(tag, "Client connection error: ${e.message}")
@@ -567,20 +569,31 @@ class OpenAiHttpServer(
         var completedNormally = false
         val currentJob = kotlinx.coroutines.currentCoroutineContext()[Job]
 
-        // Parallel watcher that detects TCP FIN/RST or socket close from the client
+        // Parallel watcher that detects TCP FIN/RST or socket close from the client.
+        // Mirrors the external-forwarding watcher: a SocketTimeoutException only
+        // means the (quiet) client sent nothing within soTimeout — it is NOT a
+        // disconnect, so keep watching instead of cancelling the generation.
         val watcherJob = serverScope.launch(Dispatchers.IO) {
-            try {
-                val buf = ByteArray(1)
-                val read = socket.getInputStream().read(buf)
-                if (read == -1) {
-                    Log.i(tag, "Client socket EOF detected during active inference, cancelling...")
-                    currentJob?.cancel(CancellationException("Client disconnected (EOF)"))
+            val buf = ByteArray(1)
+            while (isActive) {
+                try {
+                    val read = socket.getInputStream().read(buf)
+                    if (read == -1) {
+                        Log.i(tag, "Client socket EOF detected during active inference, cancelling...")
+                        currentJob?.cancel(CancellationException("Client disconnected (EOF)"))
+                    }
+                    break
+                } catch (_: SocketTimeoutException) {
+                    // A quiet client is not a disconnected client; keep watching.
+                    continue
+                } catch (_: SocketException) {
+                    Log.i(tag, "Client socket reset detected during active inference, cancelling...")
+                    currentJob?.cancel(CancellationException("Client socket closed"))
+                    break
+                } catch (_: IOException) {
+                    currentJob?.cancel(CancellationException("Client socket I/O error"))
+                    break
                 }
-            } catch (_: SocketException) {
-                Log.i(tag, "Client socket reset detected during active inference, cancelling...")
-                currentJob?.cancel(CancellationException("Client socket closed"))
-            } catch (_: IOException) {
-                currentJob?.cancel(CancellationException("Client socket I/O error"))
             }
         }
 
@@ -624,6 +637,19 @@ class OpenAiHttpServer(
         }
     }
 
+    private fun toolCallToJson(call: com.example.angi.domain.tools.ToolCall): JSONObject =
+        JSONObject().apply {
+            put("id", call.id)
+            put("type", "function")
+            put("function", JSONObject().apply {
+                put("name", call.name)
+                put(
+                    "arguments",
+                    com.example.angi.domain.tools.argumentsToJsonObject(call.arguments).toString()
+                )
+            })
+        }
+
     private suspend fun executeNonStreamingChat(
         id: String,
         created: Long,
@@ -634,6 +660,7 @@ class OpenAiHttpServer(
         val fullContent = StringBuilder()
         var promptTokens = 0L
         var completionTokens = 0L
+        var toolRequest: com.example.angi.domain.tools.ToolCall? = null
 
         val flow = inferenceEngine.generate(request)
         flow.collect { event ->
@@ -652,7 +679,7 @@ class OpenAiHttpServer(
                     throw event.throwable
                 }
                 is GenerationEvent.Completed -> {}
-                is GenerationEvent.ToolRequest -> {}
+                is GenerationEvent.ToolRequest -> if (toolRequest == null) toolRequest = event.toolCall
             }
         }
 
@@ -666,9 +693,14 @@ class OpenAiHttpServer(
                     put("index", 0)
                     put("message", JSONObject().apply {
                         put("role", "assistant")
-                        put("content", fullContent.toString())
+                        if (toolRequest != null && fullContent.isEmpty()) {
+                            put("content", JSONObject.NULL)
+                        } else {
+                            put("content", fullContent.toString())
+                        }
+                        toolRequest?.let { put("tool_calls", JSONArray().put(toolCallToJson(it))) }
                     })
-                    put("finish_reason", "stop")
+                    put("finish_reason", if (toolRequest != null) "tool_calls" else "stop")
                 })
             })
             put("usage", JSONObject().apply {
@@ -714,6 +746,7 @@ class OpenAiHttpServer(
         }
         sendSseChunk(out, initialChunk.toString())
 
+        var toolRequestSeen = false
         val flow = inferenceEngine.generate(request)
         flow.collect { event ->
             when (event) {
@@ -735,6 +768,27 @@ class OpenAiHttpServer(
                     }
                     sendSseChunk(out, chunk.toString())
                 }
+                is GenerationEvent.ToolRequest -> {
+                    toolRequestSeen = true
+                    val chunk = JSONObject().apply {
+                        put("id", id)
+                        put("object", "chat.completion.chunk")
+                        put("created", created)
+                        put("model", modelId)
+                        put("choices", JSONArray().apply {
+                            put(JSONObject().apply {
+                                put("index", 0)
+                                put("delta", JSONObject().apply {
+                                    put("tool_calls", JSONArray().put(toolCallToJson(event.toolCall).apply {
+                                        put("index", 0)
+                                    }))
+                                })
+                                put("finish_reason", JSONObject.NULL)
+                            })
+                        })
+                    }
+                    sendSseChunk(out, chunk.toString())
+                }
                 is GenerationEvent.Completed -> {
                     val finalChunk = JSONObject().apply {
                         put("id", id)
@@ -745,7 +799,7 @@ class OpenAiHttpServer(
                             put(JSONObject().apply {
                                 put("index", 0)
                                 put("delta", JSONObject())
-                                put("finish_reason", "stop")
+                                put("finish_reason", if (toolRequestSeen) "tool_calls" else "stop")
                             })
                         })
                     }
