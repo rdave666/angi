@@ -7,8 +7,10 @@ import com.example.angi.domain.tools.ToolExecutionContext
 import com.example.angi.domain.tools.ToolParameter
 import com.example.angi.domain.tools.ToolResult
 import com.example.angi.runtime.proot.LinuxSandboxManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -93,16 +95,18 @@ class LinuxExecTool(
 
         if (fresh) {
             val launcher = sandboxManager.defaultLauncher
-            // Blocking execute() ignores coroutine cancellation: destroy the
-            // process when the owning job completes with a cause. The process
-            // only exists after execute() starts it, hence the ref + hook.
+            // Blocking execute() ignores coroutine cancellation, and a Job
+            // completion handler would only fire after waitFor() returns —
+            // too late. Instead run execute() on a child deferred and await()
+            // it here: await() throws CancellationException promptly when this
+            // coroutine is cancelled, and the catch below destroys the process
+            // so the blocked waitFor() on the IO thread returns. The process
+            // only exists after execute() starts it, hence the ref + hook for
+            // the cancel-before-start race.
             val processRef = AtomicReference<Process?>()
             val job = currentCoroutineContext()[Job]
-            val completion = job?.invokeOnCompletion { cause ->
-                if (cause != null) processRef.get()?.destroyForcibly()
-            }
-            try {
-                val result = launcher.execute(
+            val deferred = async(Dispatchers.IO) {
+                launcher.execute(
                     command = command,
                     timeoutSeconds = timeoutSeconds,
                     workingDir = workingDir ?: "/root",
@@ -112,6 +116,9 @@ class LinuxExecTool(
                         if (job?.isCancelled == true) process.destroyForcibly()
                     }
                 )
+            }
+            try {
+                val result = deferred.await()
                 currentCoroutineContext().ensureActive()
                 val output = buildString {
                     if (result.stdout.isNotEmpty()) append(result.stdout)
@@ -127,8 +134,10 @@ class LinuxExecTool(
                     output = output.ifEmpty { "(Process finished with exit code ${result.exitCode})" },
                     error = if (!result.success) result.error ?: "Process exited with code ${result.exitCode}" else null
                 )
+            } catch (e: CancellationException) {
+                processRef.get()?.destroyForcibly()
+                throw e
             } finally {
-                completion?.dispose()
                 processRef.set(null)
             }
         }
