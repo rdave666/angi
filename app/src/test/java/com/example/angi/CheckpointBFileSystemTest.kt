@@ -340,12 +340,15 @@ class CheckpointBFileSystemTest {
         assertEquals(newUri, registry.getResource("folder")?.treeUriString)
         assertEquals(1, registry.getAll().size)
 
-        // Granting the same folder again under a different id is a no-op dedupe.
+        // Granting the same folder again under a different id dedupes the entry
+        // (no copy entry) but refreshes the persisted grant, so re-selecting a
+        // folder can restore a revoked grant or upgrade its capability.
         val takesBefore = fake.events.count { it.startsWith("take:") }
         registry.register(AndroidSharedResource("folder_copy", "Copy", newUri, SafCapability.READ_WRITE))
         assertEquals(1, registry.getAll().size)
         assertNull(registry.getResource("folder_copy"))
-        assertEquals(takesBefore, fake.events.count { it.startsWith("take:") })
+        assertEquals(takesBefore + 1, fake.events.count { it.startsWith("take:") })
+        assertEquals(SafCapability.READ_WRITE, registry.getResource("folder")?.capability)
     }
 
     @Test

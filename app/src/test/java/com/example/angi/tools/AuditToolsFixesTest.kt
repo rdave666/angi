@@ -121,7 +121,7 @@ class AuditToolsFixesTest {
     }
 
     @Test
-    fun executorPropagatesCancellationInsteadOfSwallowingToResult() = runBlocking {
+    fun executorPropagatesCancellationInsteadOfSwallowingToResult(): Unit = runBlocking {
         val registry = ToolRegistry()
         registry.register(StubTool(def()) { throw CancellationException("stop") })
         val executor = ToolExecutor(registry, StubPolicy())
@@ -271,7 +271,7 @@ class AuditToolsFixesTest {
     // ---- DynamicToolProvider shell bridge cancellation ----
 
     @Test
-    fun dynamicShellBridgeCancellationPropagates() = runBlocking {
+    fun dynamicShellBridgeCancellationPropagates(): Unit = runBlocking {
         val root = File(System.getProperty("java.io.tmpdir"), "angi-audit-${System.nanoTime()}")
         root.mkdirs()
         val spec = CustomToolSpec(
@@ -298,7 +298,7 @@ class AuditToolsFixesTest {
     // ---- WebFetch blocking call cancellation ----
 
     @Test
-    fun webFetchCancellationCancelsBlockingCallAndPropagates() = runBlocking {
+    fun webFetchCancellationCancelsBlockingCallAndPropagates(): Unit = runBlocking {
         val server = ServerSocket(0)
         val port = server.localPort
         val worker = thread {
