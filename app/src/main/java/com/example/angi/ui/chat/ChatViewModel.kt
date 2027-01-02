@@ -13,6 +13,7 @@ import com.example.angi.domain.conversation.GenerationState
 import com.example.angi.domain.conversation.Message
 import com.example.angi.domain.inference.RuntimeInfo
 import com.example.angi.domain.models.ModelDescriptor
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -34,6 +35,14 @@ data class ChatUiState(
     val pendingConfirmation: PendingToolConfirmation? = null,
     val inferenceReady: Boolean = false
 )
+
+/**
+ * True only while a generation is actually in flight. [GenerationState.Failed]
+ * is terminal (ConversationService leaves it latched), so it must not count as
+ * busy — otherwise it would disable Unload forever after a single failure.
+ */
+internal fun isGenerationBusy(state: GenerationState): Boolean =
+    state !is GenerationState.Idle && state !is GenerationState.Failed
 
 class ChatViewModel : ViewModel() {
 
@@ -61,8 +70,13 @@ class ChatViewModel : ViewModel() {
         initializeChat()
     }
 
+    // Parent job of the collectors launched by initializeChat(); cancelled
+    // before any re-init (clearHistory) so collectors never duplicate.
+    private var initJob: Job? = null
+
     private fun initializeChat() {
-        viewModelScope.launch {
+        initJob?.cancel()
+        initJob = viewModelScope.launch {
             val conv = conversationRepo.getOrCreateCurrentConversation()
             val activeM = modelRepo.getActiveModel()
             _uiState.value = _uiState.value.copy(
@@ -117,12 +131,18 @@ class ChatViewModel : ViewModel() {
         val conv = _uiState.value.conversation ?: return
         if (draft.isEmpty()) return
 
-        _uiState.value = _uiState.value.copy(draftInput = "")
+        _uiState.value = _uiState.value.copy(draftInput = "", errorMessage = null)
         convService.sendUserMessage(
             conversationId = conv.id,
             userText = draft,
             currentMessages = _uiState.value.messages
         )
+    }
+
+    fun clearErrorMessage() {
+        if (_uiState.value.errorMessage != null) {
+            _uiState.value = _uiState.value.copy(errorMessage = null)
+        }
     }
 
     fun stopGeneration() {
@@ -163,7 +183,7 @@ class ChatViewModel : ViewModel() {
     }
 
     fun unloadActiveModel() {
-        if (_uiState.value.generationState !is GenerationState.Idle) return
+        if (isGenerationBusy(_uiState.value.generationState)) return
         viewModelScope.launch {
             val active = _uiState.value.activeModel
             val result = inferenceEngine.unloadModel()
@@ -174,7 +194,8 @@ class ChatViewModel : ViewModel() {
                 modelRepo.clearActiveModel()
                 _uiState.value = _uiState.value.copy(
                     activeModel = null,
-                    runtimeInfo = inferenceEngine.runtimeInfo()
+                    runtimeInfo = inferenceEngine.runtimeInfo(),
+                    errorMessage = null
                 )
             } else {
                 _uiState.value = _uiState.value.copy(
