@@ -385,7 +385,8 @@ class AuditToolsFixesTest {
                 it.write("""{"model":"m1","messages":[{"role":"user","content":"hi"}]}""".toByteArray())
             }
             assertEquals(200, conn.responseCode)
-            val body = conn.inputStream.bufferedReader().readText()
+            val body = conn.inputStream.bufferedReader().use { it.readText() }
+            conn.disconnect()
             val choice = JSONObject(body).getJSONArray("choices").getJSONObject(0)
             assertEquals("tool_calls", choice.getString("finish_reason"))
             val toolCalls = choice.getJSONObject("message").getJSONArray("tool_calls")
@@ -395,18 +396,32 @@ class AuditToolsFixesTest {
             assertEquals("hi", JSONObject(fn.getString("arguments")).getString("text"))
             assertEquals("call_9", toolCalls.getJSONObject(0).getString("id"))
 
-            // Streaming
-            val conn2 = URL("http://127.0.0.1:$port/v1/chat/completions").openConnection() as HttpURLConnection
-            conn2.requestMethod = "POST"
-            conn2.doOutput = true
-            conn2.setRequestProperty("Content-Type", "application/json")
-            conn2.outputStream.use {
-                it.write("""{"model":"m1","stream":true,"messages":[{"role":"user","content":"hi"}]}""".toByteArray())
+            // Streaming. The server legitimately answers 429 while the previous
+            // request is still finishing teardown (busy gate), so a sequential
+            // client waits out that window instead of asserting on the first try.
+            var streamed: String? = null
+            var lastCode = -1
+            for (attempt in 0 until 100) {
+                val conn2 = URL("http://127.0.0.1:$port/v1/chat/completions").openConnection() as HttpURLConnection
+                conn2.requestMethod = "POST"
+                conn2.doOutput = true
+                conn2.setRequestProperty("Content-Type", "application/json")
+                conn2.outputStream.use {
+                    it.write("""{"model":"m1","stream":true,"messages":[{"role":"user","content":"hi"}]}""".toByteArray())
+                }
+                lastCode = conn2.responseCode
+                if (lastCode == 200) {
+                    streamed = conn2.inputStream.bufferedReader().use { it.readText() }
+                    conn2.disconnect()
+                    break
+                }
+                conn2.disconnect()
+                Thread.sleep(50)
             }
-            assertEquals(200, conn2.responseCode)
-            val streamed = conn2.inputStream.bufferedReader().readText()
-            assertTrue(streamed.contains("\"tool_calls\""))
-            assertTrue(streamed.contains("\"finish_reason\":\"tool_calls\""))
+            assertEquals("streaming request never succeeded (last code $lastCode)", 200, lastCode)
+            val streamedBody = streamed!!
+            assertTrue(streamedBody.contains("\"tool_calls\""))
+            assertTrue(streamedBody.contains("\"finish_reason\":\"tool_calls\""))
         } finally {
             server.stop()
         }

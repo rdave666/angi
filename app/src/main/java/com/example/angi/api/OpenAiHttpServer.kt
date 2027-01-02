@@ -22,7 +22,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -58,7 +58,10 @@ class OpenAiHttpServer(
     private var serverSocket: ServerSocket? = null
     private var serverJob: Job? = null
     private val serverScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
-    private val inferenceLock = Mutex()
+    // Busy gate for single inference: a Semaphore (not a coroutine-owned
+    // Mutex) so acquire/release pair safely across the IO-dispatch and
+    // watcher-teardown boundaries of a request handler.
+    private val inferenceLock = Semaphore(1)
     private val upstreamClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS) // SSE can legitimately be long-lived.
@@ -421,7 +424,7 @@ class OpenAiHttpServer(
         }
 
         // Runtime rule 2: Generation already active / busy -> 429
-        if (info.runtimeState == RuntimeState.GENERATION_ACTIVE || !inferenceLock.tryLock()) {
+        if (info.runtimeState == RuntimeState.GENERATION_ACTIVE || !inferenceLock.tryAcquire()) {
             sendError(out, 429, "Rate limit exceeded", "rate_limit_exceeded", "Inference engine is currently busy with another request.")
             return
         }
@@ -482,7 +485,7 @@ class OpenAiHttpServer(
                 }
             }
         } finally {
-            inferenceLock.unlock()
+            inferenceLock.release()
         }
     }
 
@@ -521,7 +524,7 @@ class OpenAiHttpServer(
             }
         }
 
-        if (info.runtimeState == RuntimeState.GENERATION_ACTIVE || !inferenceLock.tryLock()) {
+        if (info.runtimeState == RuntimeState.GENERATION_ACTIVE || !inferenceLock.tryAcquire()) {
             sendError(out, 429, "Rate limit exceeded", "rate_limit_exceeded", "Inference engine is currently busy.")
             return
         }
@@ -553,7 +556,7 @@ class OpenAiHttpServer(
                 }
             }
         } finally {
-            inferenceLock.unlock()
+            inferenceLock.release()
         }
     }
 
