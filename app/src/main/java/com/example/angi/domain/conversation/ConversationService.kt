@@ -23,14 +23,18 @@ import com.example.angi.domain.tools.ToolExecutor
 import com.example.angi.domain.tools.ToolExecutionContext
 import com.example.angi.domain.tools.ToolRegistry
 import com.example.angi.tools.extensible.SkillCatalog
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Autonomous objective → plan → tool execution → observation → adaptation loop.
@@ -86,24 +90,56 @@ Operate as an agent, not a chatbot that only gives instructions:
     private val _pendingConfirmation = MutableStateFlow<PendingToolConfirmation?>(null)
     val pendingConfirmation: StateFlow<PendingToolConfirmation?> = _pendingConfirmation.asStateFlow()
 
+    @Volatile
     private var activeJob: Job? = null
 
     @Volatile
     private var activeInferenceEngine: InferenceEngine? = null
 
+    /** Serializes synchronous claim transitions (send / confirm / deny / stop). */
+    private val stateLock = Any()
+
+    /**
+     * Monotonic run token. Every accepted send/resume (and every stop) claims a
+     * new token; a stale run must not publish state, clear the successor's
+     * engine, or overwrite its outcome.
+     */
+    private val generationToken = AtomicLong(0L)
+
+    private fun isCurrent(token: Long): Boolean = generationToken.get() == token
+
+    private fun setStateIfCurrent(token: Long, state: GenerationState) {
+        if (isCurrent(token)) _generationState.value = state
+    }
+
+    private fun clearEngineIfCurrent(token: Long) {
+        if (isCurrent(token)) activeInferenceEngine = null
+    }
+
+    /**
+     * Claims the busy slot synchronously (under [stateLock], before launching)
+     * so a double-send cannot spawn concurrent jobs. Returns whether the
+     * message was accepted; callers should clear their draft only on `true`.
+     */
     fun sendUserMessage(
         conversationId: String,
         userText: String,
         currentMessages: List<Message>,
         toolConfirmed: Boolean = false
-    ) {
-        if (_generationState.value !is GenerationState.Idle &&
-            _generationState.value !is GenerationState.Failed &&
-            _generationState.value !is GenerationState.AwaitingConfirmation
-        ) {
-            return
+    ): Boolean {
+        var token = -1L
+        synchronized(stateLock) {
+            val state = _generationState.value
+            val allowed = (state is GenerationState.Idle ||
+                state is GenerationState.Failed ||
+                state is GenerationState.AwaitingConfirmation) &&
+                _pendingConfirmation.value == null
+            if (allowed) {
+                token = generationToken.incrementAndGet()
+                _generationState.value = GenerationState.Preparing("Starting...")
+            }
         }
-        if (_pendingConfirmation.value != null) return
+        if (token < 0L) return false
 
         val userMessage = Message.User(
             id = UUID.randomUUID().toString(),
@@ -112,13 +148,15 @@ Operate as an agent, not a chatbot that only gives instructions:
         )
 
         activeJob = scope.launch {
+          try {
             conversationRepository.saveMessage(userMessage)
+            if (!isCurrent(token)) return@launch
 
             val settings = settingsRepository.settings.value
             val useExternal = settings.inferenceSource == InferenceSource.EXTERNAL
             val engine = if (useExternal) {
                 externalInferenceEngine ?: run {
-                    _generationState.value = GenerationState.Failed("External inference provider is unavailable.")
+                    setStateIfCurrent(token, GenerationState.Failed("External inference provider is unavailable."))
                     return@launch
                 }
             } else {
@@ -128,17 +166,21 @@ Operate as an agent, not a chatbot that only gives instructions:
 
             if (useExternal) {
                 if (settings.externalApiBaseUrl.isBlank() || settings.externalApiKey.isBlank()) {
-                    _generationState.value = GenerationState.Failed(
-                        "External provider needs an OpenAI-compatible endpoint and API key."
+                    setStateIfCurrent(
+                        token,
+                        GenerationState.Failed(
+                            "External provider needs an OpenAI-compatible endpoint and API key."
+                        )
                     )
-                    activeInferenceEngine = null
                     return@launch
                 }
                 if (settings.externalModelId.isBlank()) {
-                    _generationState.value = GenerationState.Failed(
-                        "Select an external model in Settings before starting a chat."
+                    setStateIfCurrent(
+                        token,
+                        GenerationState.Failed(
+                            "Select an external model in Settings before starting a chat."
+                        )
                     )
-                    activeInferenceEngine = null
                     return@launch
                 }
             }
@@ -147,10 +189,12 @@ Operate as an agent, not a chatbot that only gives instructions:
                 null
             } else {
                 modelRepository.getActiveModel() ?: run {
-                    _generationState.value = GenerationState.Failed(
-                        "No active model found. Please select a model in Model Manager."
+                    setStateIfCurrent(
+                        token,
+                        GenerationState.Failed(
+                            "No active model found. Please select a model in Model Manager."
+                        )
                     )
-                    activeInferenceEngine = null
                     return@launch
                 }
             }
@@ -165,35 +209,39 @@ Operate as an agent, not a chatbot that only gives instructions:
             }
 
             var plan = agentPlanner.createPlan(userText, availableTools.map { it.name })
-            _activePlan.value = plan
-            _lastOutcome.value = null
+            if (isCurrent(token)) {
+                _activePlan.value = plan
+                _lastOutcome.value = null
+            }
             var currentHistory = currentMessages + userMessage
             var toolStepCount = 0
             var reflectionCount = 0
             val failureSignatures = mutableListOf<String>()
             val failures = mutableListOf<String>()
 
-            try {
-                runAgentLoop(
-                    conversationId = conversationId,
-                    engine = engine,
-                    useExternal = useExternal,
-                    settings = settings,
-                    localModel = localModel,
-                    availableTools = availableTools,
-                    toolNames = toolNames,
-                    initialHistory = currentHistory,
-                    initialPlan = plan,
-                    initialToolSteps = toolStepCount,
-                    initialReflectionCount = reflectionCount,
-                    failureSignatures = failureSignatures,
-                    failures = failures,
-                    toolConfirmed = toolConfirmed
-                )
-            } finally {
-                activeInferenceEngine = null
-            }
+            runAgentLoop(
+                conversationId = conversationId,
+                engine = engine,
+                useExternal = useExternal,
+                settings = settings,
+                localModel = localModel,
+                availableTools = availableTools,
+                toolNames = toolNames,
+                initialHistory = currentHistory,
+                initialPlan = plan,
+                initialToolSteps = toolStepCount,
+                initialReflectionCount = reflectionCount,
+                failureSignatures = failureSignatures,
+                failures = failures,
+                toolConfirmed = toolConfirmed,
+                generationTokenValue = token,
+                originalUserText = userText
+            )
+          } finally {
+            clearEngineIfCurrent(token)
+          }
         }
+        return true
     }
 
     private suspend fun runAgentLoop(
@@ -210,26 +258,41 @@ Operate as an agent, not a chatbot that only gives instructions:
         initialReflectionCount: Int,
         failureSignatures: MutableList<String>,
         failures: MutableList<String>,
-        toolConfirmed: Boolean = false
+        toolConfirmed: Boolean = false,
+        generationTokenValue: Long,
+        originalUserText: String = ""
     ) {
         var currentHistory = initialHistory
         var plan = initialPlan
         var toolStepCount = initialToolSteps
         var reflectionCount = initialReflectionCount
         var autoConfirm = toolConfirmed
+        // Pin the real user request for gating/recall: synthetic recovery and
+        // verification User messages appended below must not hijack either.
+        val pinnedUserText = originalUserText.ifBlank { plan.objective }
 
         while (toolStepCount + reflectionCount < MAX_TOOL_STEPS + MAX_REFLECTION_STEPS) {
-            _generationState.value = GenerationState.Preparing(
-                if (useExternal) {
-                    "Preparing external model ${settings.externalModelId}..."
-                } else {
-                    "Preparing model context on ${localModel!!.preferredCompute.name}..."
-                }
+            if (!isCurrent(generationTokenValue)) return
+            if (!useExternal && localModel == null) {
+                setStateIfCurrent(
+                    generationTokenValue,
+                    GenerationState.Failed("No active model found. Please select a model in Model Manager.")
+                )
+                return
+            }
+            setStateIfCurrent(
+                generationTokenValue,
+                GenerationState.Preparing(
+                    if (useExternal) {
+                        "Preparing external model ${settings.externalModelId}..."
+                    } else {
+                        "Preparing model context on ${localModel?.preferredCompute?.name ?: "active model"}..."
+                    }
+                )
             )
 
             val recalledMemories = runCatching {
-                val query = currentHistory.filterIsInstance<Message.User>().lastOrNull()?.text.orEmpty()
-                memoryService?.recall(query, limit = 8)?.entries.orEmpty()
+                memoryService?.recall(pinnedUserText, limit = 8)?.entries.orEmpty()
             }.getOrDefault(emptyList())
 
             // Budget skill instructions against the real prompt ceiling: reserve
@@ -252,7 +315,7 @@ Operate as an agent, not a chatbot that only gives instructions:
             val skillMaxChars = (skillAllowanceTokens * 3.5).toInt()
             var skillBlock = runCatching {
                 skillCatalog?.instructionsBlock(
-                    userText = currentHistory.filterIsInstance<Message.User>().lastOrNull()?.text.orEmpty(),
+                    userText = pinnedUserText,
                     skillsEnabled = settings.isSkillsEnabled,
                     maxChars = skillMaxChars
                 ).orEmpty()
@@ -300,12 +363,14 @@ Operate as an agent, not a chatbot that only gives instructions:
                     availableTools = availableTools,
                     systemInstruction = effectiveSystem
                 ).getOrElse {
-                    promptBuilder.build(
-                        messages = windowedHistory,
-                        availableTools = availableTools,
-                        model = localModel!!,
-                        systemInstruction = effectiveSystem
-                    )
+                    localModel?.let { model ->
+                        promptBuilder.build(
+                            messages = windowedHistory,
+                            availableTools = availableTools,
+                            model = model,
+                            systemInstruction = effectiveSystem
+                        )
+                    } ?: ""
                 }
             }
 
@@ -329,15 +394,18 @@ Operate as an agent, not a chatbot that only gives instructions:
             var generationFailed = false
             var lastMetrics: com.example.angi.domain.inference.GenerationMetrics? = null
 
-            _generationState.value = GenerationState.Generating("", 0)
+            setStateIfCurrent(generationTokenValue, GenerationState.Generating("", 0))
 
             engine.generate(request).collect { event ->
                 when (event) {
                     is GenerationEvent.Token -> {
                         streamedText.append(event.text)
-                        _generationState.value = GenerationState.Generating(
-                            streamedText.toString(),
-                            streamedText.length
+                        setStateIfCurrent(
+                            generationTokenValue,
+                            GenerationState.Generating(
+                                streamedText.toString(),
+                                streamedText.length
+                            )
                         )
                     }
                     is GenerationEvent.ToolRequest -> {
@@ -348,16 +416,19 @@ Operate as an agent, not a chatbot that only gives instructions:
                     }
                     is GenerationEvent.Error -> {
                         generationFailed = true
-                        _generationState.value = GenerationState.Failed(event.userMessage)
+                        setStateIfCurrent(generationTokenValue, GenerationState.Failed(event.userMessage))
                     }
                     is GenerationEvent.Completed -> Unit
                 }
             }
 
+            if (!isCurrent(generationTokenValue)) return
             if (generationFailed) {
                 val errorText = (_generationState.value as? GenerationState.Failed)?.error ?: "Inference failed"
                 failures.add(errorText)
-                _lastOutcome.value = agentPlanner.buildOutcome(plan, "", failures, aborted = true)
+                if (isCurrent(generationTokenValue)) {
+                    _lastOutcome.value = agentPlanner.buildOutcome(plan, "", failures, aborted = true)
+                }
                 return
             }
 
@@ -399,28 +470,65 @@ Operate as an agent, not a chatbot that only gives instructions:
                 }
                 runCatching { memoryService?.extractFromAssistantText(assistantMsg.text, conversationId) }
                 val outcome = agentPlanner.buildOutcome(plan, assistantMsg.text, failures)
-                _lastOutcome.value = outcome
-                _generationState.value = GenerationState.Idle
+                if (isCurrent(generationTokenValue)) {
+                    _lastOutcome.value = outcome
+                    setStateIfCurrent(generationTokenValue, GenerationState.Idle)
+                }
                 return
             }
 
             if (toolStepCount >= MAX_TOOL_STEPS) {
+                // Persist a synthetic result so this Assistant(toolCall) is answered.
                 val limitMessage = "Stopped: maximum $MAX_TOOL_STEPS tool steps reached."
+                val consumed = persistSyntheticToolResult(
+                    conversationId = conversationId,
+                    toolCall = toolCall,
+                    errorCode = "STEP_LIMIT",
+                    output = "$limitMessage The proposed '${toolCall.name}' call was not executed.",
+                    plan = plan,
+                    currentHistory = currentHistory,
+                    toolNames = toolNames,
+                    failureSignatures = failureSignatures,
+                    failures = failures
+                )
+                plan = consumed.plan
                 failures.add(limitMessage)
-                _lastOutcome.value = agentPlanner.buildOutcome(plan, assistantMsg.text, failures, aborted = true)
-                _generationState.value = GenerationState.Failed(limitMessage)
+                if (isCurrent(generationTokenValue)) {
+                    _lastOutcome.value = agentPlanner.buildOutcome(plan, assistantMsg.text, failures, aborted = true)
+                    setStateIfCurrent(generationTokenValue, GenerationState.Failed(limitMessage))
+                }
                 return
             }
 
             toolStepCount++
-            _generationState.value = GenerationState.ExecutingTool(toolCall.name)
+            setStateIfCurrent(generationTokenValue, GenerationState.ExecutingTool(toolCall.name))
 
-            val rawToolResult = toolExecutor.execute(
-                toolName = toolCall.name,
-                arguments = toolCall.arguments,
-                confirmed = autoConfirm,
-                context = ToolExecutionContext(conversationId)
-            )
+            val rawToolResult = try {
+                toolExecutor.execute(
+                    toolName = toolCall.name,
+                    arguments = toolCall.arguments,
+                    confirmed = autoConfirm,
+                    context = ToolExecutionContext(conversationId)
+                )
+            } catch (e: CancellationException) {
+                // Cancellation must propagate, never become a fabricated failure
+                // result. ToolExecutor's own runCatching fix is owned elsewhere;
+                // once it rethrows, this path closes the orphan tool call.
+                withContext(NonCancellable) {
+                    persistSyntheticToolResult(
+                        conversationId = conversationId,
+                        toolCall = toolCall,
+                        errorCode = "STOPPED",
+                        output = "Generation stopped while '${toolCall.name}' was executing; its result is unknown and it was not recorded as a failure.",
+                        plan = plan,
+                        currentHistory = currentHistory,
+                        toolNames = toolNames,
+                        failureSignatures = failureSignatures,
+                        failures = failures
+                    )
+                }
+                throw e
+            }
 
             if (rawToolResult.requiresConfirmation) {
                 _pendingConfirmation.value = PendingToolConfirmation(
@@ -430,9 +538,16 @@ Operate as an agent, not a chatbot that only gives instructions:
                     toolCallId = toolCall.id,
                     pendingHistory = currentHistory,
                     pendingPlan = plan,
-                    toolStepCount = toolStepCount
+                    toolStepCount = toolStepCount,
+                    failures = failures.toList(),
+                    failureSignatures = failureSignatures.toList(),
+                    reflectionCount = reflectionCount,
+                    originalUserText = pinnedUserText,
+                    useExternal = useExternal,
+                    externalModelId = if (useExternal) settings.externalModelId else null,
+                    localModelId = localModel?.id
                 )
-                _generationState.value = GenerationState.AwaitingConfirmation(toolCall, toolCall.name)
+                setStateIfCurrent(generationTokenValue, GenerationState.AwaitingConfirmation(toolCall, toolCall.name))
                 return
             }
 
@@ -452,10 +567,69 @@ Operate as an agent, not a chatbot that only gives instructions:
         }
 
         val limitMessage = "Stopped: bounded autonomous step budget reached before verification."
+        // Defensive: never leave an Assistant(toolCall) without its Tool message.
+        orphanToolCall(currentHistory)?.let { orphan ->
+            val consumed = persistSyntheticToolResult(
+                conversationId = conversationId,
+                toolCall = orphan,
+                errorCode = "STEP_LIMIT",
+                output = "$limitMessage The proposed '${orphan.name}' call was not executed.",
+                plan = plan,
+                currentHistory = currentHistory,
+                toolNames = toolNames,
+                failureSignatures = failureSignatures,
+                failures = failures
+            )
+            plan = consumed.plan
+            currentHistory = consumed.history
+        }
         failures.add(limitMessage)
-        _lastOutcome.value = agentPlanner.buildOutcome(plan, "", failures, aborted = true)
-        _generationState.value = GenerationState.Failed(limitMessage)
+        if (isCurrent(generationTokenValue)) {
+            _lastOutcome.value = agentPlanner.buildOutcome(plan, "", failures, aborted = true)
+            setStateIfCurrent(generationTokenValue, GenerationState.Failed(limitMessage))
+        }
     }
+
+    /** Last Assistant tool call in [history] not yet answered by a matching Tool message. */
+    private fun orphanToolCall(history: List<Message>): ToolCall? {
+        var pending: ToolCall? = null
+        for (message in history) {
+            when (message) {
+                is Message.Assistant -> pending = message.toolCall
+                is Message.Tool -> if (pending != null && message.result.callId == pending.id) pending = null
+                is Message.User -> Unit
+            }
+        }
+        return pending
+    }
+
+    /** Persists a denied/step-limit/stopped result through the normal consume path. */
+    private suspend fun persistSyntheticToolResult(
+        conversationId: String,
+        toolCall: ToolCall,
+        errorCode: String,
+        output: String,
+        plan: ObjectivePlan,
+        currentHistory: List<Message>,
+        toolNames: Set<String>,
+        failureSignatures: MutableList<String>,
+        failures: MutableList<String>
+    ): ConsumptionResult = consumeToolResult(
+        conversationId = conversationId,
+        toolCall = toolCall,
+        toolResult = com.example.angi.domain.tools.ToolResult(
+            callId = toolCall.id,
+            toolName = toolCall.name,
+            isSuccess = false,
+            output = output,
+            error = errorCode
+        ),
+        plan = plan,
+        currentHistory = currentHistory,
+        toolNames = toolNames,
+        failureSignatures = failureSignatures,
+        failures = failures
+    )
 
     private data class ConsumptionResult(val plan: ObjectivePlan, val history: List<Message>)
 
@@ -513,51 +687,132 @@ Operate as an agent, not a chatbot that only gives instructions:
         return ConsumptionResult(nextPlan, nextHistory)
     }
 
-    fun confirmPendingTool() {
-        val pending = _pendingConfirmation.value ?: return
-        _pendingConfirmation.value = null
+    fun confirmPendingTool() = resumePending(approved = true)
+
+    fun denyPendingTool() = resumePending(approved = false)
+
+    /** Atomically claims the pending confirmation before launching the resume job. */
+    private fun resumePending(approved: Boolean) {
+        var claimed: PendingToolConfirmation? = null
+        var token = -1L
+        synchronized(stateLock) {
+            val current = _pendingConfirmation.value
+            if (current != null) {
+                claimed = current
+                _pendingConfirmation.value = null
+                token = generationToken.incrementAndGet()
+                _generationState.value = if (approved) {
+                    GenerationState.ExecutingTool(current.toolName)
+                } else {
+                    GenerationState.Preparing("Resuming after denied tool call...")
+                }
+            }
+        }
+        val pending = claimed ?: return
         activeJob = scope.launch {
-            continueAfterConfirmation(pending, approved = true)
+            continueAfterConfirmation(pending, approved = approved, token = token)
         }
     }
 
-    fun denyPendingTool() {
-        val pending = _pendingConfirmation.value ?: return
-        _pendingConfirmation.value = null
-        activeJob = scope.launch {
-            continueAfterConfirmation(pending, approved = false)
-        }
-    }
-
-    private suspend fun continueAfterConfirmation(pending: PendingToolConfirmation, approved: Boolean) {
+    private suspend fun continueAfterConfirmation(
+        pending: PendingToolConfirmation,
+        approved: Boolean,
+        token: Long
+    ) {
         val settings = settingsRepository.settings.value
-        val useExternal = settings.inferenceSource == InferenceSource.EXTERNAL
-        val engine = if (useExternal) externalInferenceEngine else inferenceEngine
-        if (engine == null) {
-            _generationState.value = GenerationState.Failed("Inference engine unavailable.")
-            return
+        // Resume on the routing captured at send time when available; a settings
+        // flip while awaiting confirmation must not silently swap engines/models.
+        val useExternal = pending.useExternal ?: (settings.inferenceSource == InferenceSource.EXTERNAL)
+        val effectiveSettings = if (pending.useExternal == null) {
+            settings
+        } else {
+            settings.copy(
+                inferenceSource = if (useExternal) InferenceSource.EXTERNAL else InferenceSource.LOCAL,
+                externalModelId = pending.externalModelId ?: settings.externalModelId
+            )
         }
-        activeInferenceEngine = engine
-        val localModel = if (useExternal) null else modelRepository.getActiveModel()
+        val engine = if (useExternal) externalInferenceEngine else inferenceEngine
         val availableTools = toolRegistry.getAllDefinitions()
             .filter { settingsRepository.isToolEnabled(it.name) }
         val toolNames = availableTools.map { it.name }.toSet()
-        val failures = mutableListOf<String>()
-        val failureSignatures = mutableListOf<String>()
+        val failures = pending.failures.toMutableList()
+        val failureSignatures = pending.failureSignatures.toMutableList()
+        val localModel = if (useExternal) {
+            null
+        } else if (pending.localModelId != null) {
+            runCatching { modelRepository.getModelById(pending.localModelId) }.getOrNull()
+                ?: modelRepository.getActiveModel()?.takeIf { it.id == pending.localModelId }
+        } else {
+            modelRepository.getActiveModel()
+        }
+        val validationError: String? = when {
+            engine == null -> "Inference engine unavailable."
+            useExternal && (effectiveSettings.externalApiBaseUrl.isBlank() || effectiveSettings.externalApiKey.isBlank()) ->
+                "External provider needs an OpenAI-compatible endpoint and API key."
+            useExternal && effectiveSettings.externalModelId.isBlank() ->
+                "Select an external model in Settings before starting a chat."
+            !useExternal && localModel == null ->
+                "No active model found. Please select a model in Model Manager."
+            else -> null
+        }
         try {
             var history = pending.pendingHistory
-            var plan = pending.pendingPlan ?: agentPlanner.createPlan("Approved tool action", availableTools.map { it.name })
-            if (approved) {
-                _generationState.value = GenerationState.ExecutingTool(pending.toolName)
-                val result = toolExecutor.execute(
-                    toolName = pending.toolName,
-                    arguments = pending.arguments,
-                    confirmed = true,
-                    context = ToolExecutionContext(pending.conversationId)
-                )
-                val consumed = consumeToolResult(
+            var plan = pending.pendingPlan ?: agentPlanner.createPlan(
+                pending.originalUserText.ifBlank { "Approved tool action" },
+                availableTools.map { it.name }
+            )
+            if (validationError != null) {
+                // Answer the pending tool call synthetically, then fail truthfully
+                // instead of crashing (previously localModel!! in the loop).
+                val consumed = persistSyntheticToolResult(
                     conversationId = pending.conversationId,
                     toolCall = ToolCall(pending.toolCallId, pending.toolName, pending.arguments),
+                    errorCode = "RESUME_VALIDATION_FAILED",
+                    output = "Pending tool '${pending.toolName}' was not executed: $validationError",
+                    plan = plan,
+                    currentHistory = history,
+                    toolNames = toolNames,
+                    failureSignatures = failureSignatures,
+                    failures = failures
+                )
+                plan = consumed.plan
+                if (isCurrent(token)) {
+                    _lastOutcome.value = agentPlanner.buildOutcome(plan, "", failures, aborted = true)
+                    setStateIfCurrent(token, GenerationState.Failed(validationError))
+                }
+                return
+            }
+            if (!isCurrent(token)) return
+            activeInferenceEngine = engine
+            if (approved) {
+                setStateIfCurrent(token, GenerationState.ExecutingTool(pending.toolName))
+                val toolCall = ToolCall(pending.toolCallId, pending.toolName, pending.arguments)
+                val result = try {
+                    toolExecutor.execute(
+                        toolName = pending.toolName,
+                        arguments = pending.arguments,
+                        confirmed = true,
+                        context = ToolExecutionContext(pending.conversationId)
+                    )
+                } catch (e: CancellationException) {
+                    withContext(NonCancellable) {
+                        persistSyntheticToolResult(
+                            conversationId = pending.conversationId,
+                            toolCall = toolCall,
+                            errorCode = "STOPPED",
+                            output = "Generation stopped while '${pending.toolName}' was executing; its result is unknown and it was not recorded as a failure.",
+                            plan = plan,
+                            currentHistory = history,
+                            toolNames = toolNames,
+                            failureSignatures = failureSignatures,
+                            failures = failures
+                        )
+                    }
+                    throw e
+                }
+                val consumed = consumeToolResult(
+                    conversationId = pending.conversationId,
+                    toolCall = toolCall,
                     toolResult = result.copy(callId = pending.toolCallId),
                     plan = plan,
                     currentHistory = history,
@@ -568,17 +823,11 @@ Operate as an agent, not a chatbot that only gives instructions:
                 plan = consumed.plan
                 history = consumed.history
             } else {
-                val denied = com.example.angi.domain.tools.ToolResult(
-                    callId = pending.toolCallId,
-                    toolName = pending.toolName,
-                    isSuccess = false,
-                    output = "User denied permission to execute '${pending.toolName}'.",
-                    error = "USER_DENIED"
-                )
-                val consumed = consumeToolResult(
+                val consumed = persistSyntheticToolResult(
                     conversationId = pending.conversationId,
                     toolCall = ToolCall(pending.toolCallId, pending.toolName, pending.arguments),
-                    toolResult = denied,
+                    errorCode = "USER_DENIED",
+                    output = "User denied permission to execute '${pending.toolName}'.",
                     plan = plan,
                     currentHistory = history,
                     toolNames = toolNames,
@@ -590,32 +839,80 @@ Operate as an agent, not a chatbot that only gives instructions:
             }
             runAgentLoop(
                 conversationId = pending.conversationId,
-                engine = engine,
+                engine = engine!!,
                 useExternal = useExternal,
-                settings = settings,
+                settings = effectiveSettings,
                 localModel = localModel,
                 availableTools = availableTools,
                 toolNames = toolNames,
                 initialHistory = history,
                 initialPlan = plan,
                 initialToolSteps = pending.toolStepCount,
-                initialReflectionCount = 1,
+                initialReflectionCount = pending.reflectionCount,
                 failureSignatures = failureSignatures,
-                failures = failures
+                failures = failures,
+                generationTokenValue = token,
+                originalUserText = pending.originalUserText.ifBlank { plan.objective }
             )
         } finally {
-            activeInferenceEngine = null
+            clearEngineIfCurrent(token)
         }
     }
 
     fun stopGeneration() {
-        scope.launch {
-            _generationState.value = GenerationState.Stopping
-            activeInferenceEngine?.cancel()
-            activeJob?.cancel()
-            activeInferenceEngine = null
+        var job: Job? = null
+        var engine: InferenceEngine? = null
+        var pending: PendingToolConfirmation? = null
+        var stopToken = -1L
+        synchronized(stateLock) {
+            job = activeJob
+            engine = activeInferenceEngine
+            pending = _pendingConfirmation.value
             _pendingConfirmation.value = null
-            _generationState.value = GenerationState.Idle
+            // Invalidate the running token so its finally cannot null a successor's engine.
+            stopToken = generationToken.incrementAndGet()
+            _generationState.value = GenerationState.Stopping
+        }
+        // Job first, then engine (inside the stopper below); Idle only after join.
+        job?.cancel()
+        scope.launch {
+            if (engine != null) {
+                try {
+                    engine.cancel()
+                } catch (e: CancellationException) {
+                    // Engine-side cancellation is the goal; keep stopping.
+                } catch (e: Exception) {
+                    // Best-effort engine cancel; job cancellation above is authoritative.
+                }
+            }
+            job?.join()
+            if (pending != null) {
+                // Stop during confirmation: the loop already returned, so no
+                // CancellationException path exists. Close the orphan explicitly.
+                withContext(NonCancellable) {
+                    val availableTools = toolRegistry.getAllDefinitions()
+                        .filter { settingsRepository.isToolEnabled(it.name) }
+                    val plan = pending.pendingPlan ?: agentPlanner.createPlan(
+                        pending.originalUserText.ifBlank { "Approved tool action" },
+                        availableTools.map { it.name }
+                    )
+                    persistSyntheticToolResult(
+                        conversationId = pending.conversationId,
+                        toolCall = ToolCall(pending.toolCallId, pending.toolName, pending.arguments),
+                        errorCode = "STOPPED",
+                        output = "Generation stopped while awaiting confirmation for '${pending.toolName}'; the tool was not executed.",
+                        plan = plan,
+                        currentHistory = pending.pendingHistory,
+                        toolNames = availableTools.map { it.name }.toSet(),
+                        failureSignatures = pending.failureSignatures.toMutableList(),
+                        failures = pending.failures.toMutableList()
+                    )
+                }
+            }
+            if (isCurrent(stopToken)) {
+                activeInferenceEngine = null
+                _generationState.value = GenerationState.Idle
+            }
         }
     }
 
