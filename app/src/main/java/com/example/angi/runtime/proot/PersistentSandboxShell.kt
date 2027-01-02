@@ -62,7 +62,18 @@ class PersistentSandboxShell(
         val wrappedCommand = "$command ; __exit=\$? ; printf '\\n\\036%s\\037%d\\037%d\\037%s\\036\\n' '$nonce' \"\$__exit\" \"\$\$\" \"\$PWD\" >&1"
         h.writeLine(wrappedCommand)
 
-        val result = withTimeoutOrNull(timeoutSeconds.seconds) { sink.done.await() }
+        val result = try {
+            withTimeoutOrNull(timeoutSeconds.seconds) { sink.done.await() }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            // Caller cancelled: kill the foreground command so it cannot
+            // interleave with the next command, and clear the sink.
+            try {
+                cancelForeground()
+            } finally {
+                currentSink.compareAndSet(sink, null)
+            }
+            throw e
+        }
         if (result == null) {
             cancelForeground()
             val recovered = withTimeoutOrNull(2.seconds) { sink.done.await() }

@@ -33,6 +33,7 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
@@ -395,13 +396,21 @@ class GenieXInferenceEngine(
             val toolName = json.getString("tool")
             val argsObj = json.optJSONObject("arguments")
             val argsMap = mutableMapOf<String, Any?>()
-            argsObj?.keys()?.forEach { k -> argsMap[k] = argsObj.get(k) }
+            argsObj?.keys()?.forEach { k -> argsMap[k] = jsonValueToKotlin(argsObj.get(k)) }
             ToolCall(
                 id = "call_${System.currentTimeMillis()}",
                 name = toolName,
                 arguments = argsMap
             )
         }.getOrNull()
+    }
+
+    /** Convert org.json values to plain Kotlin types so validation/prompt replay see Map/List/scalars. */
+    private fun jsonValueToKotlin(value: Any?): Any? = when (value) {
+        null, JSONObject.NULL -> null
+        is JSONObject -> value.keys().asSequence().associateWith { jsonValueToKotlin(value.get(it)) }
+        is JSONArray -> (0 until value.length()).map { jsonValueToKotlin(value.get(it)) }
+        else -> value
     }
 
     companion object {

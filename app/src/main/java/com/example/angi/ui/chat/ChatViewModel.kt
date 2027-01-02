@@ -66,13 +66,15 @@ class ChatViewModel : ViewModel() {
     private val _uiState = MutableStateFlow(ChatUiState())
     val uiState: StateFlow<ChatUiState> = _uiState.asStateFlow()
 
+    // Parent job of the collectors launched by initializeChat(); cancelled
+    // before any re-init (clearHistory) so collectors never duplicate.
+    // Declared before init{}: property initializers run in textual order,
+    // so declaring it after init would null the first handle.
+    private var initJob: Job? = null
+
     init {
         initializeChat()
     }
-
-    // Parent job of the collectors launched by initializeChat(); cancelled
-    // before any re-init (clearHistory) so collectors never duplicate.
-    private var initJob: Job? = null
 
     private fun initializeChat() {
         initJob?.cancel()
@@ -131,12 +133,19 @@ class ChatViewModel : ViewModel() {
         val conv = _uiState.value.conversation ?: return
         if (draft.isEmpty()) return
 
-        _uiState.value = _uiState.value.copy(draftInput = "", errorMessage = null)
-        convService.sendUserMessage(
+        val accepted = convService.sendUserMessage(
             conversationId = conv.id,
             userText = draft,
             currentMessages = _uiState.value.messages
         )
+        if (accepted) {
+            _uiState.value = _uiState.value.copy(draftInput = "", errorMessage = null)
+        } else {
+            // Busy-rejected: keep the draft, surface why it was not sent.
+            _uiState.value = _uiState.value.copy(
+                errorMessage = "A generation is already in progress; your message was not sent."
+            )
+        }
     }
 
     fun clearErrorMessage() {

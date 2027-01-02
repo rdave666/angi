@@ -83,7 +83,7 @@ class ConversationServiceTest {
             id: String,
             lifecycleState: com.example.angi.domain.models.ModelLifecycleState
         ) = Unit
-        override suspend fun importModelFromUri(uri: Uri, displayName: String): Result<ModelDescriptor> =
+        override suspend fun importModelFromUri(uri: Uri, displayName: String?): Result<ModelDescriptor> =
             Result.failure(IllegalStateException("stub"))
         override suspend fun deleteModel(id: String): Result<Unit> = Result.success(Unit)
         override suspend fun getActiveModel(): ModelDescriptor? = if (available) descriptor else null

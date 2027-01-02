@@ -33,6 +33,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 
@@ -492,7 +493,7 @@ Operate as an agent, not a chatbot that only gives instructions:
                     failures = failures
                 )
                 plan = consumed.plan
-                failures.add(limitMessage)
+                // consumeToolResult already recorded the STEP_LIMIT failure.
                 if (isCurrent(generationTokenValue)) {
                     _lastOutcome.value = agentPlanner.buildOutcome(plan, assistantMsg.text, failures, aborted = true)
                     setStateIfCurrent(generationTokenValue, GenerationState.Failed(limitMessage))
@@ -659,7 +660,7 @@ Operate as an agent, not a chatbot that only gives instructions:
         var nextPlan = agentPlanner.recordEvidence(plan, evidence)
         _activePlan.value = nextPlan
 
-        if (!toolResult.isSuccess) {
+        if (!toolResult.isSuccess && toolResult.error != "STOPPED") {
             val definition = toolRegistry.getTool(toolCall.name)?.definition
             val advice = FailureRecovery.advise(
                 result = toolResult,
@@ -876,16 +877,20 @@ Operate as an agent, not a chatbot that only gives instructions:
         // Job first, then engine (inside the stopper below); Idle only after join.
         job?.cancel()
         scope.launch {
-            if (engine != null) {
-                try {
-                    engine.cancel()
-                } catch (e: CancellationException) {
-                    // Engine-side cancellation is the goal; keep stopping.
-                } catch (e: Exception) {
-                    // Best-effort engine cancel; job cancellation above is authoritative.
+            // Bounded: a native flow ignoring cancellation must not wedge
+            // the service in Stopping forever (all sends would be rejected).
+            withTimeoutOrNull(10_000) {
+                if (engine != null) {
+                    try {
+                        engine.cancel()
+                    } catch (e: CancellationException) {
+                        // Engine-side cancellation is the goal; keep stopping.
+                    } catch (e: Exception) {
+                        // Best-effort engine cancel; job cancellation above is authoritative.
+                    }
                 }
+                job?.join()
             }
-            job?.join()
             if (pending != null) {
                 // Stop during confirmation: the loop already returned, so no
                 // CancellationException path exists. Close the orphan explicitly.
