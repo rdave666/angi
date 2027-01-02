@@ -218,7 +218,8 @@ def relay(store, controller_token, worker_token, host='127.0.0.1', port=8765):
 
 
 def run_process(argv, cwd, timeout, input_text=None):
-    env = {k: v for k, v in os.environ.items() if not k.startswith('ANGI_BRIDGE_')}
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith('ANGI_BRIDGE_') and k != 'ANGI_API_TOKEN'}
     with tempfile.TemporaryFile() as stdin_file:
         if input_text:
             stdin_file.write(input_text.encode())
