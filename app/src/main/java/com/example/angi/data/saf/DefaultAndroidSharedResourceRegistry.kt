@@ -58,9 +58,26 @@ class DefaultAndroidSharedResourceRegistry(
             val current = _resourcesFlow.value
 
             // Dedupe by tree URI: granting the same folder twice (even under a
-            // new generated id) keeps the existing entry untouched.
+            // new generated id) keeps the existing entry -- but refreshes its
+            // persisted grant first, so re-selecting a folder to restore a
+            // revoked grant or upgrade read-only access actually takes the
+            // new persistable permission and updates the stored capability.
             val byTreeUri = current.firstOrNull { it.treeUriString == resource.treeUriString }
             if (byTreeUri != null && byTreeUri.resourceId != resource.resourceId) {
+                val flags = takePersistedFlags(uri)
+                if (flags == 0) {
+                    throw IllegalStateException(
+                        "SAF grant for '${resource.displayName}' could not be persisted " +
+                            "(no read or write permission was retained by the system); not registered."
+                    )
+                }
+                val refreshed = byTreeUri.copy(capability = capabilityForFlags(flags))
+                grantedFlagsByResourceId[refreshed.resourceId] = flags
+                val next = _resourcesFlow.value.map {
+                    if (it.resourceId == refreshed.resourceId) refreshed else it
+                }
+                saveToPrefs(next)
+                _resourcesFlow.value = next
                 return@withLock
             }
 
@@ -72,14 +89,7 @@ class DefaultAndroidSharedResourceRegistry(
                 grantedFlagsByResourceId.remove(byId.resourceId)
             }
 
-            val readWrite = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-            runCatching { takePersistableUriPermission(uri, readWrite) }
-            var persistedFlags = runCatching { persistedFlagsFor(uri) }.getOrDefault(0)
-            if (persistedFlags == 0) {
-                // Provider offered no read/write grant: fall back to READ.
-                runCatching { takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
-                persistedFlags = runCatching { persistedFlagsFor(uri) }.getOrDefault(0)
-            }
+            val persistedFlags = takePersistedFlags(uri)
             if (persistedFlags == 0) {
                 // Nothing actually persisted: abort instead of storing a
                 // capability the system never granted. If this replaced an
@@ -126,6 +136,27 @@ class DefaultAndroidSharedResourceRegistry(
             saveToPrefs(next)
             _resourcesFlow.value = next
         }
+    }
+
+    /** Take a persistable grant (READ|WRITE, falling back to READ) and return
+     *  the flags the system actually retained — 0 if none persisted. */
+    private fun takePersistedFlags(uri: Uri): Int {
+        val readWrite = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        runCatching { takePersistableUriPermission(uri, readWrite) }
+        var persistedFlags = runCatching { persistedFlagsFor(uri) }.getOrDefault(0)
+        if (persistedFlags == 0) {
+            // Provider offered no read/write grant: fall back to READ.
+            runCatching { takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+            persistedFlags = runCatching { persistedFlagsFor(uri) }.getOrDefault(0)
+        }
+        return persistedFlags
+    }
+
+    private fun capabilityForFlags(flags: Int): SafCapability = when {
+        flags and Intent.FLAG_GRANT_READ_URI_PERMISSION != 0 &&
+            flags and Intent.FLAG_GRANT_WRITE_URI_PERMISSION != 0 -> SafCapability.READ_WRITE
+        flags and Intent.FLAG_GRANT_WRITE_URI_PERMISSION != 0 -> SafCapability.WRITE
+        else -> SafCapability.READ
     }
 
     private fun releaseRecorded(target: AndroidSharedResource) {

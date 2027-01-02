@@ -6,9 +6,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.atomic.AtomicBoolean
@@ -66,9 +68,16 @@ class PersistentSandboxShell(
             withTimeoutOrNull(timeoutSeconds.seconds) { sink.done.await() }
         } catch (e: kotlinx.coroutines.CancellationException) {
             // Caller cancelled: kill the foreground command so it cannot
-            // interleave with the next command, and clear the sink.
+            // interleave with the next command. Finish the cancellation
+            // (await this sink, or reset the shell) BEFORE releasing the
+            // mutex -- otherwise the async cancel worker could still be
+            // escalating signals when the next command starts, and kill it.
             try {
-                cancelForeground()
+                withContext(NonCancellable) {
+                    cancelForeground()
+                    val finished = withTimeoutOrNull(3.seconds) { sink.done.await() }
+                    if (finished == null) reset()
+                }
             } finally {
                 currentSink.compareAndSet(sink, null)
             }
@@ -103,14 +112,17 @@ class PersistentSandboxShell(
             reset()
             return
         }
+        // Capture the sink being cancelled: checking the mutable currentSink
+        // could observe the NEXT command's sink and signal that command.
+        val targetSink = currentSink.get()
         scope.launch {
             for (sig in listOf("INT", "TERM", "KILL")) {
                 sendSignalToChildren(pid, sig)
                 delay(400.milliseconds)
-                val done = currentSink.get()?.done?.isCompleted
-                if (done == true || currentSink.get() == null) return@launch
+                if (targetSink?.done?.isCompleted == true) return@launch
             }
-            reset()
+            // Only reset if no newer command has taken over the shell.
+            if (currentSink.get() == targetSink) reset()
         }
     }
 
