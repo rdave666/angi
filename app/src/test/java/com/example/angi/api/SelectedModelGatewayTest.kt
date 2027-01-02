@@ -14,6 +14,9 @@ import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.ServerSocket
 import java.net.URL
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 @RunWith(RobolectricTestRunner::class)
@@ -183,6 +186,110 @@ class SelectedModelGatewayTest {
         val (status, response) = request(port2, "/v1/chat/completions", """{"model":"other-model"}""")
         assertEquals(400, status)
         assertTrue(response.contains("invalid_request_error"))
+    }
+
+    /** Upstream whose first reply is held until released, so a test can observe the gateway while a forward is in flight. */
+    private class BlockingUpstream(private val reply: String = """{"id":"blocked-upstream"}""") : AutoCloseable {
+        private val socket = ServerSocket(0)
+        val port: Int = socket.localPort
+        val firstReceived = CountDownLatch(1)
+        val releaseFirst = CountDownLatch(1)
+        private val failure = AtomicReference<Throwable?>(null)
+        private val connections = AtomicInteger(0)
+        private val handlers = mutableListOf<Thread>()
+        @Volatile private var closed = false
+        private val thread = Thread {
+            try {
+                while (!closed) {
+                    val peer = socket.accept()
+                    val first = connections.getAndIncrement() == 0
+                    val handler = Thread {
+                        try {
+                            peer.use {
+                                it.soTimeout = 10000
+                                val input = it.getInputStream()
+                                val headerBytes = ByteArrayOutputStream()
+                                var state = 0
+                                while (state != 4) {
+                                    val b = input.read()
+                                    if (b == -1) error("Unexpected request EOF")
+                                    headerBytes.write(b)
+                                    state = when (state) {
+                                        0 -> if (b == 13) 1 else 0
+                                        1 -> if (b == 10) 2 else 0
+                                        2 -> if (b == 13) 3 else 0
+                                        else -> if (b == 10) 4 else 0
+                                    }
+                                }
+                                val header = headerBytes.toString("ISO-8859-1")
+                                val length = Regex("(?im)^content-length:\\s*(\\d+)").find(header)
+                                    ?.groupValues?.get(1)?.toInt() ?: 0
+                                val bytes = ByteArray(length)
+                                var read = 0
+                                while (read < bytes.size) {
+                                    val n = input.read(bytes, read, bytes.size - read)
+                                    if (n < 0) error("Truncated request body")
+                                    read += n
+                                }
+                                if (first) {
+                                    firstReceived.countDown()
+                                    releaseFirst.await(10, TimeUnit.SECONDS)
+                                }
+                                val payload = reply.toByteArray(Charsets.UTF_8)
+                                val response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${payload.size}\r\nConnection: close\r\n\r\n"
+                                it.getOutputStream().write(response.toByteArray(Charsets.US_ASCII))
+                                it.getOutputStream().write(payload)
+                                it.getOutputStream().flush()
+                            }
+                        } catch (e: Throwable) { if (!closed) failure.compareAndSet(null, e) }
+                    }.apply { isDaemon = true }
+                    synchronized(handlers) { handlers.add(handler) }
+                    handler.start()
+                }
+            } catch (e: Throwable) { if (!closed) failure.compareAndSet(null, e) }
+        }.apply { isDaemon = true; start() }
+
+        override fun close() {
+            closed = true
+            releaseFirst.countDown()
+            socket.close()
+            thread.join(4000)
+            synchronized(handlers) { handlers.toList() }.forEach { it.join(4000) }
+            failure.get()?.let { throw AssertionError("Blocking upstream failed", it) }
+        }
+    }
+
+    @Test fun externalForwardingBusyGateReturns429WhileInFlightAndReleasesAfterCompletion() {
+        BlockingUpstream().use { upstream ->
+            val port = start({ external(upstream.port) })
+            val body = """{"model":"angi-active-model","messages":[{"role":"user","content":"hold"}]}"""
+            val firstResult = AtomicReference<Pair<Int, String>?>(null)
+            val firstDone = CountDownLatch(1)
+            Thread {
+                try {
+                    firstResult.set(request(port, "/v1/chat/completions", body))
+                } catch (t: Throwable) {
+                    firstResult.set(-1 to t.toString())
+                } finally {
+                    firstDone.countDown()
+                }
+            }.apply { isDaemon = true; start() }
+
+            // The gateway acquires the inference gate before calling upstream,
+            // so once upstream has seen the request the gate is held.
+            assertTrue("first forwarded request never reached upstream", upstream.firstReceived.await(10, TimeUnit.SECONDS))
+            val (busyCode, busyBody) = request(port, "/v1/chat/completions", body)
+            assertEquals(429, busyCode)
+            assertTrue(busyBody.contains("rate_limit_exceeded"))
+
+            upstream.releaseFirst.countDown()
+            assertTrue("first forwarded request never completed", firstDone.await(10, TimeUnit.SECONDS))
+            assertEquals(200, firstResult.get()?.first ?: -1)
+
+            // Gate released on completion: a later request forwards normally.
+            val (afterCode, _) = request(port, "/v1/chat/completions", body)
+            assertEquals(200, afterCode)
+        }
     }
 
     @Test fun debianTokenCannotOverrideWrongTokenAndExternalCredentialsAreNeverExposedInModels() {
