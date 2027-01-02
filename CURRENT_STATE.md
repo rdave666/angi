@@ -1,19 +1,19 @@
 # ANGI — Current System State
 
 **Current App Version**: `0.2.12` (build auto from CI run number on main)
-**Current branch**: `daex/fix-all-diagnostic-critique` (PR to `main` pending)
+**Current branch**: `daex/fix-all-diagnostic-critique` synced to `main` @ `17f474a` (all three feature branches reset to `origin/main`, 0 ahead/behind)
 **Last Updated**: 2027-01-02
 
 - Fix (PR #13, merged `adcd233`, build 180): Tools-screen diagnostic Test for SAF tools no longer invents resourceId `angi-diagnostic-test` (always failed "not registered / access denied"); it uses a real granted SAF resource or reports clearly that none is granted yet.
-- Fix (this branch, critique follow-ups): SAF diagnostic is now a write→read-back→delete round-trip on a uniquely named file (no orphan test files, no guaranteed FILE_NOT_FOUND); `command` sample args are a harmless `echo`; test console prints tool+arguments for actionable failure reports; the four legacy per-tool flags are no longer consulted (`builtinEnabled` returns true — the migrated opt-out set is the single authority; Linux/Android group switches remain); skill-block budget is trimmed with the ContextManager token estimator instead of a fixed chars conversion; CI caches Robolectric runtime jars (`~/.m2`) and retries `testDebugUnitTest` 3× to absorb Maven Central 429s. The SAF round-trip also checks its write prerequisites up front (a `READ`-only folder or a disabled `android_write_file` now reports an explicit skipped round-trip instead of blaming `android_read_file`). Physical S23 retest on build 180+ still pending — confirm exact failing tool/output before further tool fixes.
+- Fix (PR #14, merged `17f474a`, build 185 published to `dev-latest`): SAF diagnostic is a write→read-back→delete round-trip on a uniquely named file (no orphan test files, no guaranteed FILE_NOT_FOUND) that checks its write prerequisites up front — a `READ`-only folder or a disabled `android_write_file` reports an explicit skipped round-trip instead of blaming `android_read_file`; `command` sample args are a harmless `echo`; test console prints tool+arguments; the four legacy per-tool flags are no longer consulted (migrated opt-out set is the single authority; Linux/Android group switches remain); skill-block budget trimmed with the ContextManager token estimator; CI caches Robolectric jars (`~/.m2`, seeded on `main` by the build-185 rerun after a Maven 429) and retries tests 3×. Physical S23 retest on build 185 still pending — confirm exact failing tool/output before further tool fixes.
 
-## Capability & tool registry + custom skills (this branch, not device-verified)
+## Capability & tool registry + custom skills (merged PR #12, not device-verified)
 
 - `ToolRegistry` is now thread-safe, sorted-snapshot and origin-aware (`BUILTIN`/`CUSTOM`/`SKILL`, skill-owner guarded); custom/skill tools cannot shadow built-ins and a live `toolsFlow` drives the Tools screen.
 - Capability policy uses the registered origin/definition (bound in `AngiApp`): any valid custom tool name works (the old `custom_` prefix gate silently disabled e.g. `weather_lookup`), per-tool toggles persist as opt-outs instead of flipping whole groups, and tools whose definition demands confirmation always prompt.
 - Custom skills: `SkillSpec`/`SkillValidator`/`SkillRepository`/`SkillCatalog` — JSON import (`{"skills":[...]}`) or dropped-in `filesDir/skills/<id>/SKILL.md` (+ optional `tools.json`); instructions enter the system prompt keyword/`alwaysActive`-gated with size bounds, bundled tools register as `SKILL`-origin through the same validation/host-allowlist/policy path. Bundled example: `github_repo_explorer` (seeded from assets on first run).
 - Settings exposes a skills master switch plus per-skill import/export/enable/delete; corrupt manifests now report errors instead of silently dropping entries.
-- Verified locally: full `:app:testDebugUnitTest` green and `:app:assembleDebug` succeeded (APK contains `assets/skills/github_repo_explorer/`). GitHub `build-apk.yml` (tests + lint + APK artifact) is the release check for this PR; physical S23 verification still pending.
+- Verified locally: full `:app:testDebugUnitTest` green and `:app:assembleDebug` succeeded (APK contains `assets/skills/github_repo_explorer/`). GitHub `build-apk.yml` (tests + Lint + APK) green on PRs #12–#14 and on `main` run 53334051310 (build 185, after rerun); physical S23 verification still pending.
 
 
 ## Build 26 (in progress) — Kali rootfs image selection fix
