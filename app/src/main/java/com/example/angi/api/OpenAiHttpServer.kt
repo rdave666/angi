@@ -5,6 +5,7 @@ import com.example.angi.data.models.ModelRepository
 import com.example.angi.data.settings.AngiSettings
 import com.example.angi.data.settings.InferenceSource
 import com.example.angi.runtime.openai.OpenAiCompatibleInferenceEngine
+import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -36,6 +37,7 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketException
 import java.net.SocketTimeoutException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.UUID
 
@@ -57,7 +59,18 @@ class OpenAiHttpServer(
     private val tag = "OpenAiHttpServer"
     private var serverSocket: ServerSocket? = null
     private var serverJob: Job? = null
-    private val serverScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    // Cancelled by stop(); recreated by start() if this instance is ever
+    // restarted (normal lifecycle discards the instance and builds a new one).
+    @Volatile
+    private var serverScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    // In-flight client sockets, so stop() can close them instead of abandoning
+    // handlers that keep generating against the shared engine during restart.
+    private val activeClientSockets: MutableSet<Socket> = ConcurrentHashMap.newKeySet<Socket>()
+    // In-flight upstream calls for external forwarding, tracked independently
+    // of their disconnect-watcher coroutines: stop() cancels these directly,
+    // because cancelling serverScope cannot interrupt a blocking execute()
+    // and may prevent a not-yet-started watcher from ever running.
+    private val activeUpstreamCalls: MutableSet<Call> = ConcurrentHashMap.newKeySet<Call>()
     // Busy gate for single inference: a Semaphore (not a coroutine-owned
     // Mutex) so acquire/release pair safely across the IO-dispatch and
     // watcher-teardown boundaries of a request handler.
@@ -92,6 +105,9 @@ class OpenAiHttpServer(
     @Synchronized
     fun start(): Int {
         if (isRunning) return boundPort
+        if (serverScope.coroutineContext[Job]?.isCancelled == true) {
+            serverScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+        }
 
         val bindAddr = InetAddress.getByName(host)
         val socket = ServerSocket().apply {
@@ -106,6 +122,7 @@ class OpenAiHttpServer(
             while (isActive && !socket.isClosed) {
                 try {
                     val clientSocket = socket.accept()
+                    activeClientSockets.add(clientSocket)
                     launch {
                         handleClient(clientSocket)
                     }
@@ -126,8 +143,29 @@ class OpenAiHttpServer(
             serverSocket?.close()
         } catch (_: Exception) {}
         serverSocket = null
+        // Close in-flight clients first so blocking socket reads/writes unblock
+        // and handlers unwind (releasing the inference gate). Cancelling
+        // serverJob alone cannot reach watchers launched directly in
+        // serverScope, so cancel the scope job too.
+        for (client in activeClientSockets) {
+            try {
+                client.close()
+            } catch (_: Exception) {}
+        }
+        activeClientSockets.clear()
+        // Cancel in-flight upstream calls directly: closing the client socket
+        // does not close the separate OkHttp connection, and with the upstream
+        // read timeout disabled a stalled provider would otherwise retain the
+        // handler and inference permit indefinitely after shutdown.
+        for (call in activeUpstreamCalls) {
+            try {
+                call.cancel()
+            } catch (_: Exception) {}
+        }
+        activeUpstreamCalls.clear()
         serverJob?.cancel()
         serverJob = null
+        serverScope.coroutineContext[Job]?.cancel()
         Log.i(tag, "OpenAI API server stopped.")
     }
 
@@ -197,6 +235,7 @@ class OpenAiHttpServer(
                 Log.w(tag, "Client connection error: ${e.message}")
             }
         } finally {
+            activeClientSockets.remove(socket)
             try {
                 socket.close()
             } catch (_: Exception) {}
@@ -275,52 +314,77 @@ class OpenAiHttpServer(
                 "External provider URL in ANGI Settings is invalid.")
             return@withContext
         }
-        val outbound = Request.Builder()
-            .url(remote)
-            .header("Authorization", "Bearer ${settings.externalApiKey}")
-            .header("Accept", "text/event-stream, application/json")
-            .post(body.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
-            .build()
-        val call = upstreamClient.newCall(outbound)
-        // The peer may close while the provider is generating without emitting tokens.
-        val watcher = serverScope.launch(Dispatchers.IO) {
-            try {
-                if (socket.getInputStream().read() == -1) call.cancel()
-            } catch (_: SocketTimeoutException) {
-                // A quiet client is not a disconnected client.
-            } catch (_: IOException) {
-                call.cancel()
-            }
+        // Same busy gate as the local handlers: one inference/upstream call at
+        // a time. Acquired only after the cheap validations above, and released
+        // in the finally below on every exit path once acquired.
+        if (!inferenceLock.tryAcquire()) {
+            sendError(out, 429, "Rate limit exceeded", "rate_limit_exceeded", "Inference engine is currently busy with another request.")
+            return@withContext
         }
-        var headersWritten = false
         try {
-            call.execute().use { response ->
-                val responseBody = response.body
-                val contentType = response.header("Content-Type")
-                    ?.takeIf { it.startsWith("text/event-stream") || it.startsWith("application/json") }
-                    ?: "application/json"
-                val header = "HTTP/1.1 ${response.code} ${response.message}\r\n" +
-                    "Content-Type: $contentType\r\n" +
-                    "Connection: close\r\n" +
-                    "Cache-Control: no-cache\r\n\r\n"
-                out.write(header.toByteArray(Charsets.UTF_8))
-                out.flush()
-                headersWritten = true
-                responseBody?.byteStream()?.use { it.copyTo(out, 8192) }
-                out.flush()
-            }
-        } catch (e: IOException) {
-            if (!headersWritten && !socket.isClosed) {
-                runCatching {
-                    sendError(out, 502, "Upstream unavailable", "upstream_error",
-                        "The selected external provider could not complete the request.")
+            val outbound = Request.Builder()
+                .url(remote)
+                .header("Authorization", "Bearer ${settings.externalApiKey}")
+                .header("Accept", "text/event-stream, application/json")
+                .post(body.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+            val call = upstreamClient.newCall(outbound)
+            activeUpstreamCalls.add(call)
+            // The peer may close while the provider is generating without emitting
+            // tokens. Mirrors the local watcher: a SocketTimeoutException only
+            // means the (quiet) client sent nothing within soTimeout — it is NOT
+            // a disconnect, so keep watching instead of letting the watcher die.
+            val watcher = serverScope.launch(Dispatchers.IO) {
+                val buf = ByteArray(1)
+                while (isActive) {
+                    try {
+                        val read = socket.getInputStream().read(buf)
+                        if (read == -1) call.cancel()
+                        break
+                    } catch (_: SocketTimeoutException) {
+                        continue
+                    } catch (_: SocketException) {
+                        call.cancel()
+                        break
+                    } catch (_: IOException) {
+                        call.cancel()
+                        break
+                    }
                 }
             }
-            Log.w(tag, "External gateway request failed: ${e.javaClass.simpleName}")
+            var headersWritten = false
+            try {
+                call.execute().use { response ->
+                    val responseBody = response.body
+                    val contentType = response.header("Content-Type")
+                        ?.takeIf { it.startsWith("text/event-stream") || it.startsWith("application/json") }
+                        ?: "application/json"
+                    val header = "HTTP/1.1 ${response.code} ${response.message}\r\n" +
+                        "Content-Type: $contentType\r\n" +
+                        "Connection: close\r\n" +
+                        "Cache-Control: no-cache\r\n\r\n"
+                    out.write(header.toByteArray(Charsets.UTF_8))
+                    out.flush()
+                    headersWritten = true
+                    responseBody?.byteStream()?.use { it.copyTo(out, 8192) }
+                    out.flush()
+                }
+            } catch (e: IOException) {
+                if (!headersWritten && !socket.isClosed) {
+                    runCatching {
+                        sendError(out, 502, "Upstream unavailable", "upstream_error",
+                            "The selected external provider could not complete the request.")
+                    }
+                }
+                Log.w(tag, "External gateway request failed: ${e.javaClass.simpleName}")
+            } finally {
+                watcher.cancel()
+                call.cancel()
+                activeUpstreamCalls.remove(call)
+                runCatching { socket.shutdownInput() }
+            }
         } finally {
-            watcher.cancel()
-            call.cancel()
-            runCatching { socket.shutdownInput() }
+            inferenceLock.release()
         }
     }
 
