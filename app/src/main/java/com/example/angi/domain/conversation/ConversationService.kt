@@ -28,6 +28,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -58,7 +59,9 @@ class ConversationService(
     private val contextManager: ContextManager? = null,
     private val agentPlanner: AgentPlanner = AgentPlanner(),
     private val skillCatalog: SkillCatalog? = null,
-    private val scope: CoroutineScope = CoroutineScope(Dispatchers.Default)
+    // SupervisorJob: one child's uncaught failure must not cancel this scope
+    // and permanently deaden every later launch (send / resume / stop).
+    private val scope: CoroutineScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
 ) {
 
     companion object {
@@ -115,6 +118,32 @@ Operate as an agent, not a chatbot that only gives instructions:
 
     private fun clearEngineIfCurrent(token: Long) {
         if (isCurrent(token)) activeInferenceEngine = null
+    }
+
+    private fun isBusyState(state: GenerationState): Boolean =
+        state is GenerationState.Preparing ||
+            state is GenerationState.Generating ||
+            state is GenerationState.ExecutingTool ||
+            state is GenerationState.Stopping
+
+    /**
+     * Terminal publish for a token-current cancellation (e.g. a
+     * CancellationException thrown by engine/tool code for this run; a user
+     * stop invalidates the token first, so its stopper owns publishing Idle).
+     * Without this the state latches busy forever, so later sends are
+     * claimed against a dead generation.
+     */
+    private fun publishIdleOnCancellation(token: Long) {
+        if (isCurrent(token) && isBusyState(_generationState.value)) {
+            _generationState.value = GenerationState.Idle
+        }
+    }
+
+    /** Terminal publish for an unexpected failure; never overwrite a successor run. */
+    private fun publishFailedOnException(token: Long, error: Throwable) {
+        val message = error.message?.takeIf { it.isNotBlank() }
+            ?: "Generation failed unexpectedly (${error::class.simpleName ?: "error"})."
+        setStateIfCurrent(token, GenerationState.Failed(message))
     }
 
     /**
@@ -238,6 +267,11 @@ Operate as an agent, not a chatbot that only gives instructions:
                 generationTokenValue = token,
                 originalUserText = userText
             )
+          } catch (e: CancellationException) {
+            publishIdleOnCancellation(token)
+            throw e
+          } catch (e: Exception) {
+            publishFailedOnException(token, e)
           } finally {
             clearEngineIfCurrent(token)
           }
@@ -711,7 +745,14 @@ Operate as an agent, not a chatbot that only gives instructions:
         }
         val pending = claimed ?: return
         activeJob = scope.launch {
-            continueAfterConfirmation(pending, approved = approved, token = token)
+            try {
+                continueAfterConfirmation(pending, approved = approved, token = token)
+            } catch (e: CancellationException) {
+                publishIdleOnCancellation(token)
+                throw e
+            } catch (e: Exception) {
+                publishFailedOnException(token, e)
+            }
         }
     }
 
@@ -865,6 +906,7 @@ Operate as an agent, not a chatbot that only gives instructions:
         var engine: InferenceEngine? = null
         var pending: PendingToolConfirmation? = null
         var stopToken = -1L
+        var nothingToStop = false
         synchronized(stateLock) {
             job = activeJob
             engine = activeInferenceEngine
@@ -872,8 +914,17 @@ Operate as an agent, not a chatbot that only gives instructions:
             _pendingConfirmation.value = null
             // Invalidate the running token so its finally cannot null a successor's engine.
             stopToken = generationToken.incrementAndGet()
-            _generationState.value = GenerationState.Stopping
+            val currentState = _generationState.value
+            // Nothing running and already terminal: keep the token claim
+            // above, but do not flash (or latch into) Stopping / erase a
+            // Failed state by publishing Idle from the stopper below.
+            nothingToStop = job?.isActive != true && pending == null &&
+                (currentState is GenerationState.Idle || currentState is GenerationState.Failed)
+            if (!nothingToStop) {
+                _generationState.value = GenerationState.Stopping
+            }
         }
+        if (nothingToStop) return
         // Job first, then engine (inside the stopper below); Idle only after join.
         job?.cancel()
         scope.launch {
