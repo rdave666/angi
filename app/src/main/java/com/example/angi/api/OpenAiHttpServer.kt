@@ -5,6 +5,7 @@ import com.example.angi.data.models.ModelRepository
 import com.example.angi.data.settings.AngiSettings
 import com.example.angi.data.settings.InferenceSource
 import com.example.angi.runtime.openai.OpenAiCompatibleInferenceEngine
+import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -65,6 +66,11 @@ class OpenAiHttpServer(
     // In-flight client sockets, so stop() can close them instead of abandoning
     // handlers that keep generating against the shared engine during restart.
     private val activeClientSockets: MutableSet<Socket> = ConcurrentHashMap.newKeySet<Socket>()
+    // In-flight upstream calls for external forwarding, tracked independently
+    // of their disconnect-watcher coroutines: stop() cancels these directly,
+    // because cancelling serverScope cannot interrupt a blocking execute()
+    // and may prevent a not-yet-started watcher from ever running.
+    private val activeUpstreamCalls: MutableSet<Call> = ConcurrentHashMap.newKeySet<Call>()
     // Busy gate for single inference: a Semaphore (not a coroutine-owned
     // Mutex) so acquire/release pair safely across the IO-dispatch and
     // watcher-teardown boundaries of a request handler.
@@ -147,6 +153,16 @@ class OpenAiHttpServer(
             } catch (_: Exception) {}
         }
         activeClientSockets.clear()
+        // Cancel in-flight upstream calls directly: closing the client socket
+        // does not close the separate OkHttp connection, and with the upstream
+        // read timeout disabled a stalled provider would otherwise retain the
+        // handler and inference permit indefinitely after shutdown.
+        for (call in activeUpstreamCalls) {
+            try {
+                call.cancel()
+            } catch (_: Exception) {}
+        }
+        activeUpstreamCalls.clear()
         serverJob?.cancel()
         serverJob = null
         serverScope.coroutineContext[Job]?.cancel()
@@ -313,6 +329,7 @@ class OpenAiHttpServer(
                 .post(body.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
                 .build()
             val call = upstreamClient.newCall(outbound)
+            activeUpstreamCalls.add(call)
             // The peer may close while the provider is generating without emitting
             // tokens. Mirrors the local watcher: a SocketTimeoutException only
             // means the (quiet) client sent nothing within soTimeout — it is NOT
@@ -363,6 +380,7 @@ class OpenAiHttpServer(
             } finally {
                 watcher.cancel()
                 call.cancel()
+                activeUpstreamCalls.remove(call)
                 runCatching { socket.shutdownInput() }
             }
         } finally {
