@@ -1,5 +1,6 @@
 package com.example.angi.tools
 
+import androidx.test.core.app.ApplicationProvider
 import com.example.angi.api.OpenAiHttpServer
 import com.example.angi.domain.context.ContextBudget
 import com.example.angi.domain.context.ContextManager
@@ -24,7 +25,9 @@ import com.example.angi.domain.tools.ToolParameter
 import com.example.angi.domain.tools.ToolRegistry
 import com.example.angi.domain.tools.ToolResult
 import com.example.angi.domain.tools.validateToolArguments
+import com.example.angi.data.settings.SettingsRepository
 import com.example.angi.runtime.openai.OpenAiCompatibleInferenceEngine
+import com.example.angi.runtime.openai.StreamedToolCallBuilder
 import com.example.angi.tools.extensible.CustomToolKind
 import com.example.angi.tools.extensible.CustomToolRepository
 import com.example.angi.tools.extensible.CustomToolSpec
@@ -221,7 +224,7 @@ class AuditToolsFixesTest {
 
     @Test
     fun streamedToolCallFragmentsAppendAndMalformedArgsRecoverToEmpty() {
-        val builder = OpenAiCompatibleInferenceEngine.StreamedToolCallBuilder()
+        val builder = StreamedToolCallBuilder()
         builder.absorb(JSONObject("""{"id":"call_","index":0,"function":{"name":"echo_","arguments":"{\"text\":"}}"""))
         builder.absorb(JSONObject("""{"id":"abc","index":0,"function":{"name":"tool","arguments":" \"hi\"}"}}"""))
         val call = builder.toToolCall()!!
@@ -229,7 +232,7 @@ class AuditToolsFixesTest {
         assertEquals("echo_tool", call.name)
         assertEquals("hi", call.arguments["text"])
 
-        val malformed = OpenAiCompatibleInferenceEngine.StreamedToolCallBuilder()
+        val malformed = StreamedToolCallBuilder()
         malformed.absorb(JSONObject("""{"id":"c9","function":{"name":"echo_tool","arguments":"{not json"}}"""))
         val recovered = malformed.toToolCall()!!
         assertEquals("c9", recovered.id)
@@ -240,6 +243,29 @@ class AuditToolsFixesTest {
 
         assertEquals("object", OpenAiCompatibleInferenceEngine.openAiTypeForType("object"))
         assertEquals("array", OpenAiCompatibleInferenceEngine.openAiTypeForType("array"))
+    }
+
+    @Test
+    fun arrayToolParameterSerializesItemsSchemaInCompleteDefinition() {
+        val engine = OpenAiCompatibleInferenceEngine(
+            SettingsRepository(ApplicationProvider.getApplicationContext())
+        )
+        val json = engine.toolDefinitionToJson(
+            def(
+                params = mapOf(
+                    "tags" to ToolParameter("array", "Tags"),
+                    "text" to ToolParameter("string", "Text")
+                ),
+                required = listOf("tags")
+            )
+        )
+        val properties = json.getJSONObject("function")
+            .getJSONObject("parameters")
+            .getJSONObject("properties")
+        val tags = properties.getJSONObject("tags")
+        assertEquals("array", tags.getString("type"))
+        assertEquals("string", tags.getJSONObject("items").getString("type"))
+        assertFalse(properties.getJSONObject("text").has("items"))
     }
 
     // ---- DynamicToolProvider shell bridge cancellation ----

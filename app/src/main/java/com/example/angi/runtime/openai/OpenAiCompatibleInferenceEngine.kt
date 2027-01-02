@@ -352,15 +352,21 @@ class OpenAiCompatibleInferenceEngine(
         return payload
     }
 
-    private fun toolDefinitionToJson(definition: ToolDefinition): JSONObject {
+    // internal (not private) so tests can cover the complete serialized definition.
+    internal fun toolDefinitionToJson(definition: ToolDefinition): JSONObject {
         val properties = JSONObject()
         definition.parameters.forEach { (name, parameter) ->
+            val type = openAiType(parameter)
             val property = JSONObject()
-                .put("type", openAiType(parameter))
+                .put("type", type)
                 .put("description", parameter.description)
             // Advertise composite params correctly instead of flattening to string.
-            if (openAiType(parameter) == "object") {
-                property.put("additionalProperties", true)
+            // OpenAI rejects array schemas without `items` (invalid_function_parameters),
+            // which would break every request merely for having such a tool enabled;
+            // ToolParameter carries no item type, so advertise string items.
+            when (type) {
+                "object" -> property.put("additionalProperties", true)
+                "array" -> property.put("items", JSONObject().put("type", "string"))
             }
             properties.put(name, property)
         }
@@ -462,33 +468,6 @@ class OpenAiCompatibleInferenceEngine(
             else -> value
         }
 
-        /**
-         * Accumulates one streamed tool call. Providers fragment `id`, function
-         * `name` and `arguments` across chunks — every fragment is appended
-         * (earlier code kept only the first id fragment).
-         */
-        class StreamedToolCallBuilder {
-            val id = StringBuilder()
-            val name = StringBuilder()
-            val arguments = StringBuilder()
-
-            fun absorb(call: JSONObject) {
-                id.append(call.optString("id", ""))
-                val function = call.optJSONObject("function") ?: return
-                name.append(function.optString("name", ""))
-                arguments.append(function.optString("arguments", ""))
-            }
-
-            fun toToolCall(): ToolCall? {
-                if (name.isEmpty()) return null
-                return ToolCall(
-                    id = id.toString().ifBlank { "call_${UUID.randomUUID()}" },
-                    name = name.toString(),
-                    arguments = parseToolArgumentsOrEmpty(arguments.toString())
-                )
-            }
-        }
-
         fun normalizeBaseUrl(input: String): String {
             val trimmed = input.trim().trimEnd('/')
             require(trimmed.isNotBlank()) { "Base URL is required" }
@@ -530,5 +509,35 @@ class OpenAiCompatibleInferenceEngine(
                 }
             }.distinct()
         }
+    }
+}
+
+/**
+ * Accumulates one streamed tool call. Providers fragment `id`, function
+ * `name` and `arguments` across chunks — every fragment is appended
+ * (earlier code kept only the first id fragment).
+ *
+ * Top-level (not nested in the companion) so callers and tests can
+ * reference it directly as `StreamedToolCallBuilder`.
+ */
+internal class StreamedToolCallBuilder {
+    val id = StringBuilder()
+    val name = StringBuilder()
+    val arguments = StringBuilder()
+
+    fun absorb(call: JSONObject) {
+        id.append(call.optString("id", ""))
+        val function = call.optJSONObject("function") ?: return
+        name.append(function.optString("name", ""))
+        arguments.append(function.optString("arguments", ""))
+    }
+
+    fun toToolCall(): ToolCall? {
+        if (name.isEmpty()) return null
+        return ToolCall(
+            id = id.toString().ifBlank { "call_${UUID.randomUUID()}" },
+            name = name.toString(),
+            arguments = OpenAiCompatibleInferenceEngine.parseToolArgumentsOrEmpty(arguments.toString())
+        )
     }
 }
