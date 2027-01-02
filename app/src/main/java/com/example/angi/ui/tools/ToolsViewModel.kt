@@ -145,15 +145,37 @@ class ToolsViewModel : ViewModel() {
      * missing, and a lone write test used to leave test files behind.
      */
     private suspend fun testSafFileRoundTrip(requested: String) {
-        val resource = chooseSafResource(preferWritable = true)
-        if (resource == null) {
-            _uiState.value = _uiState.value.copy(
-                testOutput = "Skipped — not a tool failure: $requested needs a user-granted " +
+        // The round-trip prepares its sample file with android_write_file, so
+        // it needs (a) a writable granted folder and (b) for read tests, the
+        // writer tool itself enabled. Without those this is a skipped
+        // round-trip — never report it as a reader/writer failure.
+        val resources = runCatching { safRegistry.getAll() }.getOrDefault(emptyList())
+        val writableResource = resources.firstOrNull { it.capability != SafCapability.READ }
+        if (resources.isEmpty()) {
+            setTestOutput(
+                "Skipped — not a tool failure: $requested needs a user-granted " +
                     "shared folder (SAF), but none is registered yet. Grant one in " +
                     "Diagnostics (shared folders / SAF), then tap Test again."
             )
             return
         }
+        if (writableResource == null) {
+            setTestOutput(
+                "Skipped round-trip — not a tool failure: the diagnostic needs a writable " +
+                    "shared folder, but the registered folder(s) are read-only. android_read_file " +
+                    "itself can still read existing files there from chat."
+            )
+            return
+        }
+        if (requested == "android_read_file" && !settingsRepo.isToolEnabled("android_write_file")) {
+            setTestOutput(
+                "Skipped round-trip — not a tool failure: android_write_file is disabled, so the " +
+                    "diagnostic cannot prepare a sample file for android_read_file. Enable " +
+                    "android_write_file to run the round-trip test; the reader itself was not invoked."
+            )
+            return
+        }
+        val resource = writableResource
         val fileName = "angi_diagnostic_test_" + java.util.UUID.randomUUID().toString().take(8) + ".txt"
         val content = "ANGI diagnostic test message."
         val writeArgs = mapOf<String, Any?>(
@@ -164,8 +186,14 @@ class ToolsViewModel : ViewModel() {
         val writeResult = toolExecutor.execute("android_write_file", writeArgs, confirmed = true)
         if (!writeResult.isSuccess) {
             setTestOutput(
-                "Tool: $requested\nArguments: $writeArgs\n" +
-                    "Failed (${writeResult.error ?: "error"}): could not prepare diagnostic file: ${writeResult.output}"
+                if (requested == "android_read_file") {
+                    "Tool: $requested\nArguments: $writeArgs\n" +
+                        "Skipped round-trip preparation (${writeResult.error ?: "error"}): " +
+                        "android_read_file was not invoked. Preparation write failed: ${writeResult.output}"
+                } else {
+                    "Tool: $requested\nArguments: $writeArgs\n" +
+                        "Failed (${writeResult.error ?: "error"}): could not write diagnostic file: ${writeResult.output}"
+                }
             )
             return
         }
