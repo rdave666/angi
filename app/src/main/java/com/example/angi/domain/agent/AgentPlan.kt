@@ -91,5 +91,16 @@ data class PendingToolConfirmation(
     val toolCallId: String,
     val pendingHistory: List<com.example.angi.domain.conversation.Message>,
     val pendingPlan: ObjectivePlan?,
-    val toolStepCount: Int
+    val toolStepCount: Int,
+    /** Failures/signatures accumulated before confirmation, carried into resume. */
+    val failures: List<String> = emptyList(),
+    val failureSignatures: List<String> = emptyList(),
+    /** Reflection passes already spent; resume must not reset this to a hardcoded value. */
+    val reflectionCount: Int = 0,
+    /** Original user text, pinned for memory-recall/skill gating across loop iterations and resume. */
+    val originalUserText: String = "",
+    /** Inference routing captured at send time; null means re-derive from settings on resume. */
+    val useExternal: Boolean? = null,
+    val externalModelId: String? = null,
+    val localModelId: String? = null
 )
