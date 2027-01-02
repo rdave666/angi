@@ -244,14 +244,18 @@ class SettingsRepository(
     private fun registeredTool(toolName: String): RegisteredTool? =
         runCatching { toolRegistryProvider?.invoke()?.getRegistered(toolName) }.getOrNull()
 
-    /** Legacy per-flag enablement for built-in tool names; null when [toolName] is not a known built-in. */
+    /**
+     * Legacy per-flag enablement for built-in tool names; null when [toolName] is not a known built-in.
+     * The four pre-registry per-tool flags (web_fetch/share_text/device_info/open_url)
+     * are intentionally NOT consulted here: loadSettings migrated them into the
+     * persisted opt-out set (checked first in isToolEnabled), so that set is the
+     * single authority for them and the old fields exist only for prefs compat.
+     * Flags with live Settings switches (Linux/Android groups) remain in force.
+     */
     private fun builtinEnabled(toolName: String): Boolean? {
         val s = _settings.value
         return when (toolName) {
-            "web_fetch" -> s.isWebFetchEnabled
-            "share_text" -> s.isShareEnabled
-            "device_info" -> s.isDeviceInfoEnabled
-            "open_url" -> s.isOpenUrlEnabled
+            "web_fetch", "share_text", "device_info", "open_url" -> true
             "linux_read_file" -> s.isLinuxReadFileEnabled
             "linux_write_file" -> s.isLinuxWriteFileEnabled
             "linux_list_directory" -> s.isLinuxListDirectoryEnabled
@@ -336,18 +340,7 @@ class SettingsRepository(
         val current = _settings.value
         val disabled = current.disabledToolNames.toMutableSet()
         if (enabled) disabled.remove(toolName) else disabled.add(toolName)
-        var updated = current.copy(disabledToolNames = disabled)
-        if (enabled) {
-            // Self-heal the four migrated legacy gates: enabling here must win
-            // even if a stale false flag survived from a pre-registry build.
-            updated = when (toolName) {
-                "web_fetch" -> updated.copy(isWebFetchEnabled = true)
-                "share_text" -> updated.copy(isShareEnabled = true)
-                "device_info" -> updated.copy(isDeviceInfoEnabled = true)
-                "open_url" -> updated.copy(isOpenUrlEnabled = true)
-                else -> updated
-            }
-        }
+        val updated = current.copy(disabledToolNames = disabled)
         if (updated == current) return
         updateSettings(updated)
     }

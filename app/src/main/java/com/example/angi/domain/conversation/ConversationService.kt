@@ -240,16 +240,27 @@ Operate as an agent, not a chatbot that only gives instructions:
             } ?: settings.contextLength.coerceAtLeast(0)
             val fixedText = settings.systemPrompt.orEmpty() + "\n\n" + AUTONOMOUS_PROTOCOL +
                 "\n\n" + plan.formatForPrompt()
-            val fixedTokens = contextManager?.estimateTokens(fixedText) ?: (fixedText.length / 4)
+            val estimateTokens = { text: String ->
+                contextManager?.estimateTokens(text) ?: ((text.length / 3.5).toInt() + 1)
+            }
+            val fixedTokens = estimateTokens(fixedText)
             val skillAllowanceTokens = (promptCeiling - fixedTokens - promptCeiling / 4).coerceAtLeast(0)
+            // Coarse char pre-cap for the catalog API (its own hard caps also
+            // apply), then trim in token units with the same estimator used
+            // for the rest of the prompt instead of trusting a fixed
+            // chars-per-token conversion.
             val skillMaxChars = (skillAllowanceTokens * 3.5).toInt()
-            val skillBlock = runCatching {
+            var skillBlock = runCatching {
                 skillCatalog?.instructionsBlock(
                     userText = currentHistory.filterIsInstance<Message.User>().lastOrNull()?.text.orEmpty(),
                     skillsEnabled = settings.isSkillsEnabled,
                     maxChars = skillMaxChars
                 ).orEmpty()
             }.getOrDefault("")
+            while (skillBlock.isNotEmpty() && estimateTokens(skillBlock) > skillAllowanceTokens) {
+                val excessTokens = estimateTokens(skillBlock) - skillAllowanceTokens
+                skillBlock = skillBlock.dropLast((excessTokens * 4).coerceAtLeast(1))
+            }
             val baseSystem = listOf(settings.systemPrompt.orEmpty(), AUTONOMOUS_PROTOCOL, skillBlock)
                 .filter { it.isNotBlank() }.joinToString("\n\n")
             val effectiveSystem = if (contextManager != null) {
