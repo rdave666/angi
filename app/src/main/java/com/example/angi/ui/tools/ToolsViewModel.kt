@@ -1,17 +1,22 @@
 package com.example.angi.ui.tools
 
+import android.net.Uri
+import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.AngiApp
-import com.example.angi.domain.tools.RegisteredTool
+import com.example.angi.domain.saf.AndroidSharedResource
 import com.example.angi.domain.saf.SafCapability
+import com.example.angi.domain.tools.RegisteredTool
 import com.example.angi.domain.tools.ToolDefinition
 import com.example.angi.domain.tools.ToolExecutor
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 data class ToolItemState(
     val definition: ToolDefinition,
@@ -79,6 +84,10 @@ class ToolsViewModel : ViewModel() {
         val definition = toolRegistry.getRegistered(name)?.definition
         viewModelScope.launch {
             _uiState.value = _uiState.value.copy(testOutput = "Executing $name...")
+            if (name == "android_write_file" || name == "android_read_file") {
+                testSafFileRoundTrip(name)
+                return@launch
+            }
             val arguments = sampleArguments(name, definition)
             if (arguments == null) {
                 // SAF tools need a real user-granted folder; never invent a
@@ -96,14 +105,95 @@ class ToolsViewModel : ViewModel() {
                 arguments = arguments,
                 confirmed = true
             )
+            // Echo what was run so a failure report names tool + arguments,
+            // not just a bare error string.
+            val header = "Tool: $name\nArguments: $arguments\n"
             _uiState.value = _uiState.value.copy(
                 testOutput = if (result.isSuccess) {
-                    "Success:\n${result.output}"
+                    header + "Success:\n${result.output}"
                 } else {
-                    "Failed (${result.error ?: "error"}):\n${result.output}"
+                    header + "Failed (${result.error ?: "error"}):\n${result.output}"
                 }
             )
         }
+    }
+
+    private suspend fun chooseSafResource(preferWritable: Boolean): AndroidSharedResource? {
+        val resources = runCatching { safRegistry.getAll() }.getOrDefault(emptyList())
+        return if (preferWritable) {
+            resources.firstOrNull { it.capability != SafCapability.READ } ?: resources.firstOrNull()
+        } else {
+            resources.firstOrNull()
+        }
+    }
+
+    private suspend fun deleteDiagnosticFile(resource: AndroidSharedResource, fileName: String): Boolean =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val root = DocumentFile.fromTreeUri(
+                    AngiApp.instance.applicationContext, Uri.parse(resource.treeUriString)
+                ) ?: return@runCatching false
+                val file = root.findFile(fileName) ?: return@runCatching true
+                file.delete()
+            }.getOrDefault(false)
+        }
+
+    /**
+     * SAF write/read diagnostic as a real round-trip: write a uniquely named
+     * file, optionally read it back, then delete exactly that file. A lone
+     * read test would only ever prove the (nonexistent) sample file is
+     * missing, and a lone write test used to leave test files behind.
+     */
+    private suspend fun testSafFileRoundTrip(requested: String) {
+        val resource = chooseSafResource(preferWritable = true)
+        if (resource == null) {
+            _uiState.value = _uiState.value.copy(
+                testOutput = "Skipped — not a tool failure: $requested needs a user-granted " +
+                    "shared folder (SAF), but none is registered yet. Grant one in " +
+                    "Diagnostics (shared folders / SAF), then tap Test again."
+            )
+            return
+        }
+        val fileName = "angi_diagnostic_test_" + java.util.UUID.randomUUID().toString().take(8) + ".txt"
+        val content = "ANGI diagnostic test message."
+        val writeArgs = mapOf<String, Any?>(
+            "resourceId" to resource.resourceId,
+            "relativePath" to fileName,
+            "content" to content
+        )
+        val writeResult = toolExecutor.execute("android_write_file", writeArgs, confirmed = true)
+        if (!writeResult.isSuccess) {
+            setTestOutput(
+                "Tool: $requested\nArguments: $writeArgs\n" +
+                    "Failed (${writeResult.error ?: "error"}): could not prepare diagnostic file: ${writeResult.output}"
+            )
+            return
+        }
+        var body = if (requested == "android_write_file") {
+            "Success: wrote diagnostic file '$fileName' to '${resource.displayName}'."
+        } else {
+            val readArgs = mapOf<String, Any?>(
+                "resourceId" to resource.resourceId,
+                "relativePath" to fileName
+            )
+            val readResult = toolExecutor.execute("android_read_file", readArgs, confirmed = true)
+            if (readResult.isSuccess && readResult.output.contains(content)) {
+                "Success: wrote '$fileName', read it back verbatim, round-trip verified."
+            } else {
+                "Failed (${readResult.error ?: "error"}): read-back mismatch: ${readResult.output}"
+            }
+        }
+        val cleaned = deleteDiagnosticFile(resource, fileName)
+        body += if (cleaned) {
+            "\nCleaned up: diagnostic file deleted."
+        } else {
+            "\nCleaned up: FAILED — delete '$fileName' in '${resource.displayName}' manually."
+        }
+        setTestOutput("Tool: $requested\nResource: ${resource.resourceId}\n$body")
+    }
+
+    private fun setTestOutput(text: String) {
+        _uiState.value = _uiState.value.copy(testOutput = text)
     }
 
     /**
@@ -139,6 +229,7 @@ class ToolsViewModel : ViewModel() {
                 type == "number" || type == "float" || type == "double" -> 1.0
                 type == "boolean" || type == "bool" -> true
                 param == "resourceId" -> diagnosticResourceId.orEmpty()
+                param.contains("command", ignoreCase = true) -> "echo ANGI diagnostic test"
                 param.contains("url", ignoreCase = true) -> "https://example.com"
                 param == "text" || param.contains("message", ignoreCase = true) ||
                     param.contains("content", ignoreCase = true) -> "ANGI diagnostic test message."

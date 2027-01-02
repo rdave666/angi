@@ -1,10 +1,11 @@
 # ANGI — Current System State
 
 **Current App Version**: `0.2.12` (build auto from CI run number on main)
-**Current branch**: `daex/fix-tool-diagnostic-saf-test` (PR to `main` pending)
-**Last Updated**: 2027-01-01
+**Current branch**: `daex/fix-all-diagnostic-critique` (PR to `main` pending)
+**Last Updated**: 2027-01-02
 
-- Fix: Tools-screen diagnostic Test for SAF tools (`android_read_file`/`android_write_file`/`android_list_directory`) no longer invents resourceId `angi-diagnostic-test` (which always failed "not registered / access denied"). It now uses a real granted SAF resource (preferring a writable one for writes) with a relative path, or reports clearly that no shared folder is granted yet.
+- Fix (PR #13, merged `adcd233`, build 180): Tools-screen diagnostic Test for SAF tools no longer invents resourceId `angi-diagnostic-test` (always failed "not registered / access denied"); it uses a real granted SAF resource or reports clearly that none is granted yet.
+- Fix (this branch, critique follow-ups): SAF diagnostic is now a write→read-back→delete round-trip on a uniquely named file (no orphan test files, no guaranteed FILE_NOT_FOUND); `command` sample args are a harmless `echo`; test console prints tool+arguments for actionable failure reports; the four legacy per-tool flags are no longer consulted (`builtinEnabled` returns true — the migrated opt-out set is the single authority; Linux/Android group switches remain); skill-block budget is trimmed with the ContextManager token estimator instead of a fixed chars conversion; CI caches Robolectric runtime jars (`~/.m2`) and retries `testDebugUnitTest` 3× to absorb Maven Central 429s. Physical S23 retest on build 180+ still pending — confirm exact failing tool/output before further tool fixes.
 
 ## Capability & tool registry + custom skills (this branch, not device-verified)
 

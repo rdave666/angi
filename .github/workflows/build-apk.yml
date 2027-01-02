@@ -104,8 +104,31 @@ jobs:
       - name: Test Outbound Phone Bridge
         run: python3 -m unittest discover -s connectors/phone_bridge -v
 
+      # Robolectric downloads its android-all jar from Maven Central at test
+      # runtime (not via Gradle). Maven Central rate-limits (HTTP 429) have
+      # repeatedly failed otherwise-green builds; cache the jar across runs
+      # and retry the test step to ride out transient 429s.
+      - name: Cache Robolectric runtime jars
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: robolectric-4.16.1-${{ hashFiles('gradle/libs.versions.toml') }}
+          restore-keys: |
+            robolectric-4.16.1-
+
       - name: Run Unit and Robolectric Tests
-        run: ./gradlew testDebugUnitTest --stacktrace
+        run: |
+          for attempt in 1 2 3; do
+            if ./gradlew testDebugUnitTest --stacktrace; then
+              break
+            fi
+            if [ "$attempt" = "3" ]; then
+              echo "::error::testDebugUnitTest failed after 3 attempts"
+              exit 1
+            fi
+            echo "testDebugUnitTest attempt $attempt failed; retrying in 30s"
+            sleep 30
+          done
 
       - name: Dump unit test reports
         if: always()
