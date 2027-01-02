@@ -132,9 +132,11 @@ class ProotLauncher(
         timeoutSeconds: Long,
         workingDir: String = "/root",
         extraEnv: Map<String, String> = emptyMap(),
-        maxOutputChars: Int = DEFAULT_MAX_OUTPUT_CHARS
+        maxOutputChars: Int = DEFAULT_MAX_OUTPUT_CHARS,
+        onProcessStarted: (Process) -> Unit = {}
     ): ProotResult = try {
         val process = start(command, workingDir, extraEnv)
+        onProcessStarted(process)
         val stdout = CompletableFuture.supplyAsync {
             readBounded(process.inputStream.bufferedReader(), maxOutputChars)
         }
