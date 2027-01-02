@@ -2,6 +2,8 @@ package com.example.angi.domain.conversation
 
 import com.example.angi.domain.models.ModelDescriptor
 import com.example.angi.domain.tools.ToolDefinition
+import com.example.angi.domain.tools.argumentsToJsonObject
+import org.json.JSONObject
 
 interface PromptBuilder {
     fun build(
@@ -76,11 +78,12 @@ class StandardPromptBuilder : PromptBuilder {
                     sb.append("<|im_start|>assistant\n")
                     if (msg.toolCall != null) {
                         sb.append("```tool_code\n")
-                        sb.append("{\"tool\": \"").append(msg.toolCall.name).append("\", \"arguments\": ")
-                        val argsJson = msg.toolCall.arguments.entries.joinToString(prefix = "{", postfix = "}") { (k, v) ->
-                            "\"$k\": \"$v\""
-                        }
-                        sb.append(argsJson).append("}\n```\n")
+                        sb.append(
+                            JSONObject()
+                                .put("tool", msg.toolCall.name)
+                                .put("arguments", argumentsToJsonObject(msg.toolCall.arguments))
+                                .toString()
+                        ).append("\n```\n")
                     }
                     if (msg.text.isNotEmpty()) {
                         sb.append(msg.text)
@@ -116,11 +119,12 @@ class StandardPromptBuilder : PromptBuilder {
                     sb.append("<|start_header_id|>assistant<|end_header_id|>\n\n")
                     if (msg.toolCall != null) {
                         sb.append("```tool_code\n")
-                        sb.append("{\"tool\": \"").append(msg.toolCall.name).append("\", \"arguments\": ")
-                        val argsJson = msg.toolCall.arguments.entries.joinToString(prefix = "{", postfix = "}") { (k, v) ->
-                            "\"$k\": \"$v\""
-                        }
-                        sb.append(argsJson).append("}\n```\n")
+                        sb.append(
+                            JSONObject()
+                                .put("tool", msg.toolCall.name)
+                                .put("arguments", argumentsToJsonObject(msg.toolCall.arguments))
+                                .toString()
+                        ).append("\n```\n")
                     }
                     if (msg.text.isNotEmpty()) {
                         sb.append(msg.text)
@@ -155,11 +159,12 @@ class StandardPromptBuilder : PromptBuilder {
                     sb.append("<|assistant|>\n")
                     if (msg.toolCall != null) {
                         sb.append("```tool_code\n")
-                        sb.append("{\"tool\": \"").append(msg.toolCall.name).append("\", \"arguments\": ")
-                        val argsJson = msg.toolCall.arguments.entries.joinToString(prefix = "{", postfix = "}") { (k, v) ->
-                            "\"$k\": \"$v\""
-                        }
-                        sb.append(argsJson).append("}\n```\n")
+                        sb.append(
+                            JSONObject()
+                                .put("tool", msg.toolCall.name)
+                                .put("arguments", argumentsToJsonObject(msg.toolCall.arguments))
+                                .toString()
+                        ).append("\n```\n")
                     }
                     if (msg.text.isNotEmpty()) {
                         sb.append(msg.text)

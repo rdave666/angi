@@ -79,7 +79,9 @@ class ContextManager(val budget: ContextBudget = ContextBudget()) {
         while (totalTokens(working) > messageAllowance && working.isNotEmpty() && rounds < 500) {
             rounds++
             val protected = criticalIndexes(working)
-            val droppable = working.indices.firstOrNull { it !in protected }
+            val droppable = working.indices.firstOrNull {
+                it !in protected && !pairedWithProtected(working, it, protected)
+            }
             if (droppable != null) {
                 val toDrop = dropGroup(working, droppable, protected)
                 working = working.filterIndexed { index, _ -> index !in toDrop }
@@ -93,7 +95,16 @@ class ContextManager(val budget: ContextBudget = ContextBudget()) {
                 continue
             }
             // Last resort when even the protected core exceeds the budget.
-            working = working.drop(1)
+            // Drop a leading tool pair together rather than splitting it.
+            val first = working.firstOrNull()
+            val second = working.getOrNull(1)
+            working = if (first is Message.Assistant && first.toolCall != null &&
+                second is Message.Tool && second.result.callId == first.toolCall.id
+            ) {
+                working.drop(2)
+            } else {
+                working.drop(1)
+            }
         }
 
         return ContextWindowResult(
@@ -212,8 +223,32 @@ class ContextManager(val budget: ContextBudget = ContextBudget()) {
         return critical
     }
 
+    /**
+     * True when [index] is one half of a tool pair whose other half is protected
+     * (critical). Such a message must never be dropped alone: dropping an
+     * assistant call would orphan its critical tool result, and dropping a
+     * harmless tool result would orphan a protected assistant call.
+     */
+    private fun pairedWithProtected(messages: List<Message>, index: Int, protected: Set<Int>): Boolean {
+        val message = messages[index]
+        return when (message) {
+            is Message.Assistant -> {
+                val callId = message.toolCall?.id
+                callId != null && index + 1 < messages.size &&
+                    (messages[index + 1] as? Message.Tool)?.result?.callId == callId &&
+                    index + 1 in protected
+            }
+            is Message.Tool -> index - 1 >= 0 &&
+                (messages[index - 1] as? Message.Assistant)?.toolCall?.id == message.result.callId &&
+                index - 1 in protected
+            else -> false
+        }
+    }
+
     /** Drops a tool-call assistant message together with its non-critical tool result (or vice versa). */
     private fun dropGroup(messages: List<Message>, index: Int, protected: Set<Int>): Set<Int> {
+        // Defensive: never split a pair whose other half is critical.
+        if (pairedWithProtected(messages, index, protected)) return emptySet()
         val drop = mutableSetOf(index)
         val message = messages[index]
         if (message is Message.Assistant) {
