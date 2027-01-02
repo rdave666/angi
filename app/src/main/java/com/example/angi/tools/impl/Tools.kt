@@ -12,7 +12,10 @@ import com.example.angi.domain.tools.ToolDefinition
 import com.example.angi.domain.tools.ToolParameter
 import com.example.angi.domain.tools.ToolRegistry
 import com.example.angi.domain.tools.ToolResult
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -141,13 +144,31 @@ class WebFetchTool : AngiTool {
             )
         }
 
-        runCatching {
+        // Blocking execute() ignores coroutine cancellation: cancel the OkHttp
+        // call when the owning job completes with a cause (cancellation).
+        val call = try {
             val request = Request.Builder()
                 .url(url)
                 .header("User-Agent", "ANGI-OnDevice-Agent/1.0")
                 .build()
+            client.newCall(request)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            return@withContext ToolResult(
+                callId = "fetch",
+                toolName = definition.name,
+                isSuccess = false,
+                output = "Network fetch failed: ${e.localizedMessage}",
+                error = e.message
+            )
+        }
+        currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) call.cancel()
+        }
 
-            client.newCall(request).execute().use { response ->
+        return@withContext try {
+            call.execute().use { response ->
                 if (!response.isSuccessful) {
                     ToolResult(
                         callId = "fetch",
@@ -167,7 +188,11 @@ class WebFetchTool : AngiTool {
                     )
                 }
             }
-        }.getOrElse { e ->
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            // OkHttp surfaces our cancellation as IOException("Canceled").
+            if (call.isCanceled()) throw CancellationException("Web fetch cancelled").apply { initCause(e) }
             ToolResult(
                 callId = "fetch",
                 toolName = definition.name,

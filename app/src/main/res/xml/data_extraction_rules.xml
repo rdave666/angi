@@ -7,7 +7,9 @@
     <cloud-backup>
         <exclude domain="sharedpref" path="angi_phone_bridge.xml"/>
     <exclude domain="sharedpref" path="angi_external_secrets.xml"/>
+        <exclude domain="sharedpref" path="angi_settings.xml"/>
         <exclude domain="file" path="linux-sandbox/rootfs/root/.local/state/angi-bridge/"/>
+        <exclude domain="file" path="linux-sandbox/rootfs/root/.config/angi/"/>
         <!-- TODO: Use <include> and <exclude> to control what is backed up.
         <include .../>
         <exclude .../>
@@ -16,7 +18,9 @@
     <device-transfer>
         <exclude domain="sharedpref" path="angi_phone_bridge.xml"/>
         <exclude domain="sharedpref" path="angi_external_secrets.xml"/>
+        <exclude domain="sharedpref" path="angi_settings.xml"/>
         <exclude domain="file" path="linux-sandbox/rootfs/root/.local/state/angi-bridge/"/>
+        <exclude domain="file" path="linux-sandbox/rootfs/root/.config/angi/"/>
     </device-transfer>
     <!--
     <device-transfer>

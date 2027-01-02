@@ -8,7 +8,10 @@ import com.example.angi.domain.tools.ToolOrigin
 import com.example.angi.domain.tools.ToolRegistry
 import com.example.angi.domain.tools.ToolResult
 import com.example.angi.domain.tools.validateToolArguments
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Interceptor
@@ -175,8 +178,14 @@ class DynamicToolProvider(
                 .addInterceptor(HostGuardInterceptor(allowed))
                 .build()
 
-            runCatching {
-                client.newCall(request).execute().use { response ->
+            // Blocking execute() ignores coroutine cancellation: cancel the OkHttp
+            // call when the owning job completes with a cause (cancellation).
+            val call = client.newCall(request)
+            currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+                if (cause != null) call.cancel()
+            }
+            try {
+                call.execute().use { response ->
                     val (bodyText, truncated) = readBoundedBody(response)
                     if (response.code in 300..399) {
                         failure(
@@ -194,7 +203,12 @@ class DynamicToolProvider(
                         )
                     }
                 }
-            }.getOrElse { e ->
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                // A call we cancelled because our coroutine was cancelled surfaces
+                // as IOException("Canceled"); that is cancellation, not a network error.
+                if (call.isCanceled()) throw CancellationException("HTTP tool call cancelled").apply { initCause(e) }
                 when {
                     e is SecurityException && e.message?.startsWith("HOST_NOT_ALLOWED") == true ->
                         failure("HOST_NOT_ALLOWED", e.message ?: "Host not allowed")
@@ -216,9 +230,13 @@ class DynamicToolProvider(
                 ?: return failure("INVALID_ARGUMENTS", "Failed to render shell command for '${spec.name}'")
             val bridge = shellBridge
                 ?: return failure("SHELL_BRIDGE_UNAVAILABLE", "Shell bridge unavailable")
-            val result = runCatching { bridge(command, execContext) }
-                .getOrElse { e -> failure("SHELL_BRIDGE_ERROR", "Shell bridge failed: ${e.localizedMessage}") }
-                ?: return failure("SHELL_BRIDGE_UNAVAILABLE", "Shell bridge unavailable")
+            val result = try {
+                bridge(command, execContext)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                return failure("SHELL_BRIDGE_ERROR", "Shell bridge failed: ${e.localizedMessage}")
+            } ?: return failure("SHELL_BRIDGE_UNAVAILABLE", "Shell bridge unavailable")
             // Normalize identity: bridges must not leak a placeholder call/tool name.
             return result.copy(callId = definition.name, toolName = definition.name)
         }

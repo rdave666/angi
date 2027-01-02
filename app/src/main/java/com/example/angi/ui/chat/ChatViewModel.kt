@@ -13,6 +13,7 @@ import com.example.angi.domain.conversation.GenerationState
 import com.example.angi.domain.conversation.Message
 import com.example.angi.domain.inference.RuntimeInfo
 import com.example.angi.domain.models.ModelDescriptor
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -34,6 +35,14 @@ data class ChatUiState(
     val pendingConfirmation: PendingToolConfirmation? = null,
     val inferenceReady: Boolean = false
 )
+
+/**
+ * True only while a generation is actually in flight. [GenerationState.Failed]
+ * is terminal (ConversationService leaves it latched), so it must not count as
+ * busy — otherwise it would disable Unload forever after a single failure.
+ */
+internal fun isGenerationBusy(state: GenerationState): Boolean =
+    state !is GenerationState.Idle && state !is GenerationState.Failed
 
 class ChatViewModel : ViewModel() {
 
@@ -57,12 +66,19 @@ class ChatViewModel : ViewModel() {
     private val _uiState = MutableStateFlow(ChatUiState())
     val uiState: StateFlow<ChatUiState> = _uiState.asStateFlow()
 
+    // Parent job of the collectors launched by initializeChat(); cancelled
+    // before any re-init (clearHistory) so collectors never duplicate.
+    // Declared before init{}: property initializers run in textual order,
+    // so declaring it after init would null the first handle.
+    private var initJob: Job? = null
+
     init {
         initializeChat()
     }
 
     private fun initializeChat() {
-        viewModelScope.launch {
+        initJob?.cancel()
+        initJob = viewModelScope.launch {
             val conv = conversationRepo.getOrCreateCurrentConversation()
             val activeM = modelRepo.getActiveModel()
             _uiState.value = _uiState.value.copy(
@@ -117,12 +133,25 @@ class ChatViewModel : ViewModel() {
         val conv = _uiState.value.conversation ?: return
         if (draft.isEmpty()) return
 
-        _uiState.value = _uiState.value.copy(draftInput = "")
-        convService.sendUserMessage(
+        val accepted = convService.sendUserMessage(
             conversationId = conv.id,
             userText = draft,
             currentMessages = _uiState.value.messages
         )
+        if (accepted) {
+            _uiState.value = _uiState.value.copy(draftInput = "", errorMessage = null)
+        } else {
+            // Busy-rejected: keep the draft, surface why it was not sent.
+            _uiState.value = _uiState.value.copy(
+                errorMessage = "A generation is already in progress; your message was not sent."
+            )
+        }
+    }
+
+    fun clearErrorMessage() {
+        if (_uiState.value.errorMessage != null) {
+            _uiState.value = _uiState.value.copy(errorMessage = null)
+        }
     }
 
     fun stopGeneration() {
@@ -163,7 +192,7 @@ class ChatViewModel : ViewModel() {
     }
 
     fun unloadActiveModel() {
-        if (_uiState.value.generationState !is GenerationState.Idle) return
+        if (isGenerationBusy(_uiState.value.generationState)) return
         viewModelScope.launch {
             val active = _uiState.value.activeModel
             val result = inferenceEngine.unloadModel()
@@ -174,7 +203,8 @@ class ChatViewModel : ViewModel() {
                 modelRepo.clearActiveModel()
                 _uiState.value = _uiState.value.copy(
                     activeModel = null,
-                    runtimeInfo = inferenceEngine.runtimeInfo()
+                    runtimeInfo = inferenceEngine.runtimeInfo(),
+                    errorMessage = null
                 )
             } else {
                 _uiState.value = _uiState.value.copy(

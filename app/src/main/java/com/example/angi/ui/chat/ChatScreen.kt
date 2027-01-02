@@ -29,6 +29,7 @@ import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Send
@@ -89,6 +90,27 @@ import com.example.ui.theme.AngiTextPrimary
 import com.example.ui.theme.AngiTextSecondary
 import com.example.ui.theme.AngiTextTertiary
 
+/**
+ * Index of the last LazyColumn item, computed from uiState (not the possibly
+ * stale layoutInfo.totalItemsCount): message items occupy 0..messageCount-1,
+ * the empty-state placeholder occupies 0 when there are no messages, and the
+ * streaming indicator (when present) is one past the last message.
+ * Callers must scroll with an Int.MAX_VALUE offset so a tall last item is
+ * pinned to its bottom, not its top.
+ */
+internal fun chatLastItemIndex(messageCount: Int, hasGeneratingIndicator: Boolean): Int {
+    val lastMessageIndex = if (messageCount == 0) 0 else messageCount - 1
+    return if (hasGeneratingIndicator) {
+        // Empty state: placeholder at 0, streaming at 1. Non-empty: after last message.
+        if (messageCount == 0) 1 else lastMessageIndex + 1
+    } else {
+        lastMessageIndex
+    }
+}
+
+/** Auto-scroll only follows the latest content while the user is near the bottom. */
+internal fun shouldFollowLatest(isNearBottom: Boolean): Boolean = isNearBottom
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ChatScreen(
@@ -107,18 +129,22 @@ fun ChatScreen(
         }
     }
 
-    // Auto-scroll on new messages; follow streaming only when already near bottom.
+    // Auto-scroll on new messages / streaming follow, only while near bottom
+    // so a user who scrolled up is not yanked back down. Target comes from
+    // uiState (messages + generating indicator), and Int.MAX_VALUE pins the
+    // bottom of a tall last item instead of its top.
+    val hasGeneratingIndicator = uiState.generationState is GenerationState.Generating
     LaunchedEffect(uiState.messages.size) {
-        val total = listState.layoutInfo.totalItemsCount
-        if (total > 0) {
-            listState.animateScrollToItem(total - 1)
+        if (shouldFollowLatest(isNearBottom)) {
+            val target = chatLastItemIndex(uiState.messages.size, hasGeneratingIndicator)
+            listState.animateScrollToItem(target, Int.MAX_VALUE)
         }
     }
     val streamingTextLength = (uiState.generationState as? GenerationState.Generating)?.partialText?.length ?: 0
     LaunchedEffect(streamingTextLength) {
-        val total = listState.layoutInfo.totalItemsCount
-        if (total > 0 && isNearBottom && streamingTextLength > 0) {
-            listState.scrollToItem(total - 1)
+        if (streamingTextLength > 0 && shouldFollowLatest(isNearBottom)) {
+            val target = chatLastItemIndex(uiState.messages.size, hasGeneratingIndicator)
+            listState.scrollToItem(target, Int.MAX_VALUE)
         }
     }
 
@@ -172,7 +198,7 @@ fun ChatScreen(
                             }
                             if (isLoaded) {
                                 Spacer(modifier = Modifier.width(8.dp))
-                                val isBusy = uiState.generationState !is GenerationState.Idle
+                                val isBusy = isGenerationBusy(uiState.generationState)
                                 Surface(
                                     shape = RoundedCornerShape(4.dp),
                                     color = if (isBusy) AngiDarkSurfaceVariant else MaterialTheme.colorScheme.error.copy(alpha = 0.15f),
@@ -288,6 +314,47 @@ fun ChatScreen(
                 }
             }
 
+            // Dismissible error banner (e.g. failed model unload)
+            uiState.errorMessage?.let { error ->
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp)
+                        .testTag("chat_error_banner"),
+                    shape = RoundedCornerShape(8.dp),
+                    color = MaterialTheme.colorScheme.error.copy(alpha = 0.15f),
+                    border = androidx.compose.foundation.BorderStroke(
+                        1.dp,
+                        MaterialTheme.colorScheme.error.copy(alpha = 0.6f)
+                    )
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = error,
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(
+                            onClick = { viewModel.clearErrorMessage() },
+                            modifier = Modifier
+                                .size(28.dp)
+                                .testTag("chat_error_dismiss")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "Dismiss error",
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
             // Active objective / plan and verification status
             if (uiState.activePlan != null || uiState.lastOutcome != null) {
                 AgentStatusStrip(
@@ -358,8 +425,11 @@ fun ChatScreen(
                     androidx.compose.material3.SmallFloatingActionButton(
                         onClick = {
                             coroutineScope.launch {
-                                val total = listState.layoutInfo.totalItemsCount
-                                if (total > 0) listState.animateScrollToItem(total - 1)
+                                val target = chatLastItemIndex(
+                                    uiState.messages.size,
+                                    uiState.generationState is GenerationState.Generating
+                                )
+                                listState.animateScrollToItem(target, Int.MAX_VALUE)
                             }
                         },
                         containerColor = AngiDarkSurfaceElevated,

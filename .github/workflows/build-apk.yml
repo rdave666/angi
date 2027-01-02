@@ -13,18 +13,29 @@ concurrency:
   group: build-apk-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   build:
     name: Build Debug APK
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     permissions:
-      contents: write
+      contents: read
+    outputs:
+      version_name: ${{ steps.find_apk.outputs.version_name }}
+      version_code: ${{ steps.find_apk.outputs.version_code }}
+      versioned_apk_name: ${{ steps.find_apk.outputs.versioned_apk_name }}
+      build_date: ${{ steps.find_apk.outputs.build_date }}
     env:
       ORG_GRADLE_PROJECT_ciVersionCode: ${{ github.run_number }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up JDK 21
         uses: actions/setup-java@v4
@@ -59,10 +70,10 @@ jobs:
           AOSP_BUILD_REF="android-14.0.0_r1"
           AOSP_KEY_BASE="https://raw.githubusercontent.com/aosp-mirror/platform_build/${AOSP_BUILD_REF}/target/product/security"
 
-          curl --fail --silent --show-error --location \
+          curl --fail --silent --show-error --location --retry 3 \
             "${AOSP_KEY_BASE}/testkey.pk8" \
             --output aosp-testkey.pk8
-          curl --fail --silent --show-error --location \
+          curl --fail --silent --show-error --location --retry 3 \
             "${AOSP_KEY_BASE}/testkey.x509.pem" \
             --output aosp-testkey.x509.pem
 
@@ -107,28 +118,50 @@ jobs:
       # Robolectric downloads its android-all jar from Maven Central at test
       # runtime (not via Gradle). Maven Central rate-limits (HTTP 429) have
       # repeatedly failed otherwise-green builds; cache the jar across runs
-      # and retry the test step to ride out transient 429s.
+      # and retry the test step to ride out transient infra failures only.
       - name: Cache Robolectric runtime jars
         uses: actions/cache@v4
         with:
           path: ~/.m2/repository/org/robolectric
-          key: robolectric-4.16.1-${{ hashFiles('gradle/libs.versions.toml') }}
+          key: robolectric-${{ hashFiles('gradle/libs.versions.toml') }}
           restore-keys: |
-            robolectric-4.16.1-
+            robolectric-
 
       - name: Run Unit and Robolectric Tests
         run: |
           for attempt in 1 2 3; do
-            if ./gradlew testDebugUnitTest --stacktrace; then
+            attempt_log="$(mktemp)"
+            if ./gradlew testDebugUnitTest --stacktrace >"$attempt_log" 2>&1; then
+              cat "$attempt_log"
+              rm -f "$attempt_log"
+              if [ "$attempt" != "1" ]; then
+                echo "::warning::testDebugUnitTest passed on attempt $attempt after transient infrastructure failure(s) on earlier attempt(s)"
+              fi
               break
             fi
-            if [ "$attempt" = "3" ]; then
-              echo "::error::testDebugUnitTest failed after 3 attempts"
+            cat "$attempt_log"
+            if ! grep -Eq '429|Failed to fetch|Could not resolve|TransferFailed|android-all|Could not GET|Could not HEAD' "$attempt_log"; then
+              rm -f "$attempt_log"
+              echo "::error::testDebugUnitTest failed on attempt $attempt with a non-infrastructure error; failing fast without retry"
               exit 1
             fi
-            echo "testDebugUnitTest attempt $attempt failed; retrying in 30s"
+            rm -f "$attempt_log"
+            if [ "$attempt" = "3" ]; then
+              echo "::error::testDebugUnitTest failed after 3 attempts due to transient infrastructure errors"
+              exit 1
+            fi
+            echo "::warning::testDebugUnitTest attempt $attempt failed with a transient infrastructure error; retrying in 30s"
             sleep 30
           done
+
+      - name: Upload unit test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-results
+          path: app/build/test-results/**
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Dump unit test reports
         if: always()
@@ -142,6 +175,15 @@ jobs:
       - name: Run Android Lint
         run: ./gradlew lintDebug --stacktrace
 
+      - name: Upload lint reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lint-reports
+          path: app/build/reports/lint-results-debug.*
+          if-no-files-found: ignore
+          retention-days: 14
+
       - name: Build Debug APK
         run: ./gradlew assembleDebug --stacktrace
 
@@ -154,24 +196,18 @@ jobs:
           fi
           echo "Found raw APK: $RAW_APK_PATH"
 
-          # Extract versionName/versionCode. Prefer output-metadata.json (reflects the actual
-          # built APK, including CI overrides) then fall back to build.gradle.kts.
-          VERSION_NAME=""
-          VERSION_CODE=""
+          # output-metadata.json is the sole version source: it reflects the
+          # actual built APK, including CI overrides. Fail if it is absent.
           METADATA_FILE=$(find app/build/outputs/apk/debug -name "output-metadata.json" | head -n 1)
-          if [ -f "$METADATA_FILE" ]; then
-            VERSION_NAME=$(jq -r '.elements[0].versionName // empty' "$METADATA_FILE")
-            VERSION_CODE=$(jq -r '.elements[0].versionCode // empty' "$METADATA_FILE")
+          if [ -z "$METADATA_FILE" ] || [ ! -f "$METADATA_FILE" ]; then
+            echo "::error::output-metadata.json not found; treating it as the sole version source"
+            exit 1
           fi
-          if [ -z "$VERSION_NAME" ]; then
-            VERSION_NAME=$(grep 'versionName =' app/build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
-          fi
-          if [ -z "$VERSION_CODE" ]; then
-            VERSION_CODE="${GITHUB_RUN_NUMBER:-$(grep 'versionCode =' app/build.gradle.kts | head -n 1 | sed -E 's/.*= *([0-9]+).*/\1/')}"
-          fi
+          VERSION_NAME=$(jq -r '.elements[0].versionName // empty' "$METADATA_FILE")
+          VERSION_CODE=$(jq -r '.elements[0].versionCode // empty' "$METADATA_FILE")
 
           if [ -z "$VERSION_NAME" ] || [ -z "$VERSION_CODE" ]; then
-            echo "::error::Failed to extract versionName or versionCode from Gradle build files."
+            echo "::error::Failed to extract versionName or versionCode from output-metadata.json."
             exit 1
           fi
 
@@ -194,7 +230,13 @@ jobs:
           echo "APK Path: $VERSIONED_APK_PATH"
 
           echo "=== Inspecting APK native libraries and ABI packaging ==="
-          unzip -l "$VERSIONED_APK_PATH" | grep -E "lib/|assets/" || true
+          APK_CONTENTS=$(unzip -l "$VERSIONED_APK_PATH")
+          printf '%s\n' "$APK_CONTENTS"
+          if ! grep -Eq 'lib/arm64-v8a/[^[:space:]]+\.so' <<< "$APK_CONTENTS"; then
+            echo "::error::APK is missing required lib/arm64-v8a/*.so native library entries"
+            exit 1
+          fi
+          echo "APK native library packaging verified: lib/arm64-v8a/*.so entries present"
 
           echo "=== Verifying APK signing identity ==="
           APKSIGNER=$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -n 1)
@@ -204,8 +246,7 @@ jobs:
           fi
           APK_SIGNER_OUTPUT=$("$APKSIGNER" verify --print-certs "$VERSIONED_APK_PATH" 2>&1)
           echo "$APK_SIGNER_OUTPUT"
-          APK_SIGNING_SHA256=$(printf '%s\n' "$APK_SIGNER_OUTPUT" \
-            | grep -i -m1 'certificate.*sha-256.*digest' \
+          APK_SIGNING_SHA256=$(grep -i -m1 'certificate.*sha-256.*digest' <<< "$APK_SIGNER_OUTPUT" \
             | sed -E 's/.*:[[:space:]]*([0-9A-Fa-f]+).*/\1/' \
             | tr '[:upper:]' '[:lower:]')
           EXPECTED_SIGNING_SHA256="a40da80a59d170caa950cf15c18c454d47a39b26989d8b640ecd745ba71bf5dc"
@@ -226,17 +267,34 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  publish:
+    name: Publish dev-latest Release
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Debug APK Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.versioned_apk_name }}
+          path: release-apk
+
       - name: Publish to GitHub Releases
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION_NAME: ${{ needs.build.outputs.version_name }}
+          VERSION_CODE: ${{ needs.build.outputs.version_code }}
+          BUILD_DATE: ${{ needs.build.outputs.build_date }}
+          COMMIT_SHA: ${{ github.sha }}
+          APK_FILE: release-apk/${{ needs.build.outputs.versioned_apk_name }}
         run: |
-          VERSION_NAME="${{ steps.find_apk.outputs.version_name }}"
-          VERSION_CODE="${{ steps.find_apk.outputs.version_code }}"
-          APK_FILE="${{ steps.find_apk.outputs.apk_path }}"
-          BUILD_DATE="${{ steps.find_apk.outputs.build_date }}"
-          COMMIT_SHA="${{ github.sha }}"
-
           RELEASE_NOTES=$(cat <<EOF
           ## ANGI ${VERSION_NAME} (build ${VERSION_CODE})
 
@@ -253,12 +311,19 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git tag -f dev-latest "${COMMIT_SHA}"
-          git push -f origin dev-latest || true
+          git push -f origin dev-latest
+
+          REMOTE_TAG_SHA=$(git ls-remote origin refs/tags/dev-latest | awk '{print $1}')
+          if [ "$REMOTE_TAG_SHA" != "${COMMIT_SHA}" ]; then
+            echo "::error::dev-latest remote tag SHA '${REMOTE_TAG_SHA}' does not match COMMIT_SHA '${COMMIT_SHA}'"
+            exit 1
+          fi
+          echo "dev-latest remote tag verified: ${REMOTE_TAG_SHA}"
 
           # Delete and recreate the release so the published date is always current.
           if gh release view dev-latest >/dev/null 2>&1; then
             echo "Deleting previous dev-latest release (keeping tag)..."
-            gh release delete dev-latest --yes || true
+            gh release delete dev-latest --yes
           fi
 
           echo "Creating current dev-latest release..."

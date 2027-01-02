@@ -1,5 +1,6 @@
 package com.example.angi.runtime.openai
 
+import android.util.Log
 import com.example.angi.data.settings.SettingsRepository
 import com.example.angi.domain.conversation.Message
 import com.example.angi.domain.inference.GenerationEvent
@@ -12,6 +13,7 @@ import com.example.angi.domain.models.ModelDescriptor
 import com.example.angi.domain.tools.ToolCall
 import com.example.angi.domain.tools.ToolDefinition
 import com.example.angi.domain.tools.ToolParameter
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
@@ -55,7 +57,11 @@ class OpenAiCompatibleInferenceEngine(
                 .get()
                 .build()
 
-            client.newCall(request).execute().use { response ->
+            val call = client.newCall(request)
+            currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+                if (cause != null) call.cancel()
+            }
+            call.execute().use { response ->
                 val responseText = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
                     throw IllegalStateException(
@@ -65,6 +71,11 @@ class OpenAiCompatibleInferenceEngine(
                 parseModelIds(responseText).also {
                     require(it.isNotEmpty()) { "Endpoint returned no models" }
                 }
+            }
+        }.also { result ->
+            (result.exceptionOrNull() as? CancellationException)?.let { throw it }
+            if (result.exceptionOrNull() is java.io.IOException && currentCoroutineContext()[Job]?.isCancelled == true) {
+                throw CancellationException("Model discovery cancelled")
             }
         }
     }
@@ -107,9 +118,12 @@ class OpenAiCompatibleInferenceEngine(
         }
 
         var emittedCompletion = false
-        val toolId = StringBuilder()
-        val toolName = StringBuilder()
-        val toolArguments = StringBuilder()
+        // Per-index accumulation: providers stream parallel tool calls as
+        // interleaved fragments keyed by `index`. ConversationService currently
+        // executes a single ToolRequest per generation, so only the first
+        // (lowest-index) call is emitted; extras are recorded truthfully below.
+        // Follow-up (runtime agent): loop over List<ToolCall> here.
+        val streamedToolCalls = sortedMapOf<Int, StreamedToolCallBuilder>()
 
         try {
             call.execute().use { response ->
@@ -154,18 +168,11 @@ class OpenAiCompatibleInferenceEngine(
                         }
 
                         val toolCalls = delta.optJSONArray("tool_calls")
-                        if (toolCalls != null && toolCalls.length() > 0) {
-                            val streamedCall = toolCalls.optJSONObject(0)
-                            if (streamedCall != null) {
-                                val idPart = streamedCall.optString("id", "")
-                                if (idPart.isNotEmpty() && toolId.isEmpty()) toolId.append(idPart)
-                                val function = streamedCall.optJSONObject("function")
-                                if (function != null) {
-                                    val namePart = function.optString("name", "")
-                                    if (namePart.isNotEmpty()) toolName.append(namePart)
-                                    val argsPart = function.optString("arguments", "")
-                                    if (argsPart.isNotEmpty()) toolArguments.append(argsPart)
-                                }
+                        if (toolCalls != null) {
+                            for (position in 0 until toolCalls.length()) {
+                                val streamedCall = toolCalls.optJSONObject(position) ?: continue
+                                val index = if (streamedCall.has("index")) streamedCall.optInt("index", position) else position
+                                streamedToolCalls.getOrPut(index) { StreamedToolCallBuilder() }.absorb(streamedCall)
                             }
                         }
                     }
@@ -180,32 +187,30 @@ class OpenAiCompatibleInferenceEngine(
                     }
 
                     val toolCalls = message?.optJSONArray("tool_calls")
-                    if (toolCalls != null && toolCalls.length() > 0) {
-                        val firstCall = toolCalls.optJSONObject(0)
-                        if (firstCall != null) {
-                            toolId.append(firstCall.optString("id", ""))
-                            val function = firstCall.optJSONObject("function")
-                            if (function != null) {
-                                toolName.append(function.optString("name", ""))
-                                toolArguments.append(function.optString("arguments", "{}"))
-                            }
+                    if (toolCalls != null) {
+                        for (position in 0 until toolCalls.length()) {
+                            val call = toolCalls.optJSONObject(position) ?: continue
+                            streamedToolCalls.getOrPut(position) { StreamedToolCallBuilder() }.absorb(call)
                         }
                     }
                     emittedCompletion = true
                 }
 
-                if (toolName.isNotEmpty()) {
-                    val args = parseToolArguments(toolArguments.toString())
-                    send(
-                        GenerationEvent.ToolRequest(
-                            ToolCall(
-                                id = toolId.toString().ifBlank { "call_${UUID.randomUUID()}" },
-                                name = toolName.toString(),
-                                arguments = args
-                            )
+                val toolCalls = streamedToolCalls.values.mapNotNull { it.toToolCall() }
+                if (toolCalls.isNotEmpty()) {
+                    send(GenerationEvent.ToolRequest(toolCalls.first()))
+                    if (toolCalls.size > 1) {
+                        // Truthful record: extras are dropped, not silently executed
+                        // or merged. Full parallel execution is ConversationService's
+                        // follow-up (GenerationEvent.ToolRequest carries one call).
+                        Log.w(
+                            "OpenAiCompatible",
+                            "Dropped ${toolCalls.size - 1} extra parallel tool call(s) beyond first " +
+                                "'${toolCalls.first().name}': ${toolCalls.drop(1).joinToString { it.name }}"
                         )
-                    )
+                    }
                 }
+                val hasToolCall = toolCalls.isNotEmpty()
 
                 val totalMs = (System.currentTimeMillis() - startTime).toDouble()
                 send(
@@ -214,18 +219,22 @@ class OpenAiCompatibleInferenceEngine(
                             totalTimeMs = totalMs,
                             backend = "OPENAI_COMPATIBLE",
                             computeUnit = "REMOTE",
-                            stopReason = if (toolName.isNotEmpty()) "tool_calls" else "stop"
+                            stopReason = if (hasToolCall) "tool_calls" else "stop"
                         )
                     )
                 )
-                if (emittedCompletion || toolName.isNotEmpty()) {
+                if (emittedCompletion || hasToolCall) {
                     send(GenerationEvent.Completed)
                 }
             }
+        } catch (t: CancellationException) {
+            throw t
         } catch (t: Throwable) {
-            if (!call.isCanceled()) {
-                send(GenerationEvent.Error(t, "External provider error: ${t.localizedMessage ?: t.javaClass.simpleName}"))
+            if (call.isCanceled()) {
+                // Our own cancellation, not a provider failure.
+                throw CancellationException("External provider call cancelled").apply { initCause(t) }
             }
+            send(GenerationEvent.Error(t, "External provider error: ${t.localizedMessage ?: t.javaClass.simpleName}"))
         } finally {
             if (activeCall === call) activeCall = null
         }
@@ -343,15 +352,23 @@ class OpenAiCompatibleInferenceEngine(
         return payload
     }
 
-    private fun toolDefinitionToJson(definition: ToolDefinition): JSONObject {
+    // internal (not private) so tests can cover the complete serialized definition.
+    internal fun toolDefinitionToJson(definition: ToolDefinition): JSONObject {
         val properties = JSONObject()
         definition.parameters.forEach { (name, parameter) ->
-            properties.put(
-                name,
-                JSONObject()
-                    .put("type", openAiType(parameter))
-                    .put("description", parameter.description)
-            )
+            val type = openAiType(parameter)
+            val property = JSONObject()
+                .put("type", type)
+                .put("description", parameter.description)
+            // Advertise composite params correctly instead of flattening to string.
+            // OpenAI rejects array schemas without `items` (invalid_function_parameters),
+            // which would break every request merely for having such a tool enabled;
+            // ToolParameter carries no item type, so advertise string items.
+            when (type) {
+                "object" -> property.put("additionalProperties", true)
+                "array" -> property.put("items", JSONObject().put("type", "string"))
+            }
+            properties.put(name, property)
         }
 
         val parameters = JSONObject()
@@ -374,18 +391,9 @@ class OpenAiCompatibleInferenceEngine(
             )
     }
 
-    private fun openAiType(parameter: ToolParameter): String = when (parameter.type.lowercase()) {
-        "integer", "int" -> "integer"
-        "number", "float", "double" -> "number"
-        "boolean", "bool" -> "boolean"
-        else -> "string"
-    }
+    private fun openAiType(parameter: ToolParameter): String = openAiTypeForType(parameter.type)
 
-    private fun parseToolArguments(raw: String): Map<String, Any?> {
-        if (raw.isBlank()) return emptyMap()
-        val obj = JSONObject(raw)
-        return jsonObjectToMap(obj)
-    }
+    private fun parseToolArguments(raw: String): Map<String, Any?> = parseToolArgumentsOrEmpty(raw)
 
     private fun jsonObjectToMap(obj: JSONObject): Map<String, Any?> {
         val result = linkedMapOf<String, Any?>()
@@ -424,6 +432,41 @@ class OpenAiCompatibleInferenceEngine(
 
     companion object {
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+
+        fun openAiTypeForType(type: String): String = when (type.lowercase()) {
+            "integer", "int" -> "integer"
+            "number", "float", "double" -> "number"
+            "boolean", "bool" -> "boolean"
+            "object", "json" -> "object"
+            "array" -> "array"
+            else -> "string"
+        }
+
+        /**
+         * Malformed tool-argument JSON must not abort the whole generation:
+         * recover with empty arguments so ToolExecutor validation emits
+         * INVALID_ARGUMENTS and the agent loop can recover with guidance.
+         */
+        fun parseToolArgumentsOrEmpty(raw: String): Map<String, Any?> {
+            if (raw.isBlank()) return emptyMap()
+            return runCatching {
+                val obj = JSONObject(raw)
+                val result = linkedMapOf<String, Any?>()
+                obj.keys().forEach { key -> result[key] = jsonToValue(obj.get(key)) }
+                result
+            }.getOrElse { emptyMap() }
+        }
+
+        private fun jsonToValue(value: Any?): Any? = when (value) {
+            null, JSONObject.NULL -> null
+            is JSONObject -> {
+                val result = linkedMapOf<String, Any?>()
+                value.keys().forEach { key -> result[key] = jsonToValue(value.get(key)) }
+                result
+            }
+            is JSONArray -> List(value.length()) { index -> jsonToValue(value.get(index)) }
+            else -> value
+        }
 
         fun normalizeBaseUrl(input: String): String {
             val trimmed = input.trim().trimEnd('/')
@@ -466,5 +509,35 @@ class OpenAiCompatibleInferenceEngine(
                 }
             }.distinct()
         }
+    }
+}
+
+/**
+ * Accumulates one streamed tool call. Providers fragment `id`, function
+ * `name` and `arguments` across chunks — every fragment is appended
+ * (earlier code kept only the first id fragment).
+ *
+ * Top-level (not nested in the companion) so callers and tests can
+ * reference it directly as `StreamedToolCallBuilder`.
+ */
+internal class StreamedToolCallBuilder {
+    val id = StringBuilder()
+    val name = StringBuilder()
+    val arguments = StringBuilder()
+
+    fun absorb(call: JSONObject) {
+        id.append(call.optString("id", ""))
+        val function = call.optJSONObject("function") ?: return
+        name.append(function.optString("name", ""))
+        arguments.append(function.optString("arguments", ""))
+    }
+
+    fun toToolCall(): ToolCall? {
+        if (name.isEmpty()) return null
+        return ToolCall(
+            id = id.toString().ifBlank { "call_${UUID.randomUUID()}" },
+            name = name.toString(),
+            arguments = OpenAiCompatibleInferenceEngine.parseToolArgumentsOrEmpty(arguments.toString())
+        )
     }
 }

@@ -12,6 +12,8 @@ import com.example.angi.domain.tools.ToolParameter
 import com.example.angi.domain.tools.ToolResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.FileNotFoundException
+import java.io.InputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -68,6 +70,16 @@ class AndroidReadFileTool(
             error = "RESOURCE_NOT_FOUND"
         )
 
+        if (!resource.capability.allowsRead()) {
+            return@withContext ToolResult(
+                callId = "android_read",
+                toolName = definition.name,
+                isSuccess = false,
+                output = "Resource '$resourceId' was granted with WRITE-only capability. Read access is strictly denied.",
+                error = "PERMISSION_DENIED"
+            )
+        }
+
         val treeUri = Uri.parse(resource.treeUriString)
         val rootDoc = DocumentFile.fromTreeUri(context, treeUri) ?: return@withContext ToolResult(
             callId = "android_read",
@@ -76,6 +88,15 @@ class AndroidReadFileTool(
             output = "Cannot access SAF tree URI for resource '$resourceId'. Permission may have been revoked by the system or user.",
             error = "PERMISSION_DENIED"
         )
+        if (!rootExists(rootDoc)) {
+            return@withContext ToolResult(
+                callId = "android_read",
+                toolName = definition.name,
+                isSuccess = false,
+                output = "SAF provider for resource '$resourceId' is unavailable or its permission was revoked: the granted root does not exist. Re-grant the folder in Diagnostics.",
+                error = "PROVIDER_UNAVAILABLE"
+            )
+        }
 
         // Traverse hierarchy to target document
         val targetDoc = navigateToDocument(rootDoc, sanitized, createIfMissing = false)
@@ -104,12 +125,14 @@ class AndroidReadFileTool(
             val inputStream = contentResolver.openInputStream(targetDoc.uri)
                 ?: throw IllegalStateException("Could not open input stream for document URI")
 
-            val maxBytes = 256 * 1024
-            val bytes = inputStream.use { it.readBytes() }
-            val text = if (bytes.size > maxBytes) {
-                String(bytes.copyOf(maxBytes), Charsets.UTF_8) + "\n\n[... Truncated: file size ${bytes.size} bytes exceeds 256 KB limit]"
+            val bounded = inputStream.use { readBoundedUtf8(it) }
+            val reportedSize = targetDoc.length().takeIf { it > 0 }
+            val text = if (bounded.truncated) {
+                bounded.text + "\n\n[... Truncated: file" +
+                    (reportedSize?.let { " ($it bytes)" } ?: "") +
+                    " exceeds 256 KB limit; only the first 256 KB were read]"
             } else {
-                String(bytes, Charsets.UTF_8)
+                bounded.text
             }
 
             ToolResult(
@@ -119,13 +142,29 @@ class AndroidReadFileTool(
                 output = text
             )
         }.getOrElse { e ->
-            ToolResult(
-                callId = "android_read",
-                toolName = definition.name,
-                isSuccess = false,
-                output = "Error reading shared file '$sanitized': ${e.localizedMessage}",
-                error = e.message
-            )
+            when (e) {
+                is SecurityException -> ToolResult(
+                    callId = "android_read",
+                    toolName = definition.name,
+                    isSuccess = false,
+                    output = "Permission denied reading shared file '$sanitized' in resource '$resourceId': ${e.localizedMessage}",
+                    error = "PERMISSION_DENIED"
+                )
+                is FileNotFoundException -> ToolResult(
+                    callId = "android_read",
+                    toolName = definition.name,
+                    isSuccess = false,
+                    output = "File not found at relative path '$sanitized' inside resource '$resourceId'",
+                    error = "FILE_NOT_FOUND"
+                )
+                else -> ToolResult(
+                    callId = "android_read",
+                    toolName = definition.name,
+                    isSuccess = false,
+                    output = "Error reading shared file '$sanitized': ${e.localizedMessage}",
+                    error = e.message
+                )
+            }
         }
     }
 }
@@ -183,8 +222,9 @@ class AndroidWriteFileTool(
             error = "RESOURCE_NOT_FOUND"
         )
 
-        // Capability check: Resource must permit writes
-        if (resource.capability == SafCapability.READ) {
+        // Capability check (symmetric with read/list): writes require a
+        // WRITE-capable grant (WRITE or READ_WRITE), never a READ-only one.
+        if (!resource.capability.allowsWrite()) {
             return@withContext ToolResult(
                 callId = "android_write",
                 toolName = definition.name,
@@ -202,6 +242,15 @@ class AndroidWriteFileTool(
             output = "Cannot access SAF tree URI for resource '$resourceId'. Permission may have been revoked.",
             error = "PERMISSION_DENIED"
         )
+        if (!rootExists(rootDoc)) {
+            return@withContext ToolResult(
+                callId = "android_write",
+                toolName = definition.name,
+                isSuccess = false,
+                output = "SAF provider for resource '$resourceId' is unavailable or its permission was revoked: the granted root does not exist. Re-grant the folder in Diagnostics.",
+                error = "PROVIDER_UNAVAILABLE"
+            )
+        }
 
         runCatching {
             val targetDoc = navigateToDocument(rootDoc, sanitized, createIfMissing = true)
@@ -273,6 +322,16 @@ class AndroidListDirectoryTool(
             error = "RESOURCE_NOT_FOUND"
         )
 
+        if (!resource.capability.allowsRead()) {
+            return@withContext ToolResult(
+                callId = "android_list",
+                toolName = definition.name,
+                isSuccess = false,
+                output = "Resource '$resourceId' was granted with WRITE-only capability. Listing (read) access is strictly denied.",
+                error = "PERMISSION_DENIED"
+            )
+        }
+
         val treeUri = Uri.parse(resource.treeUriString)
         val rootDoc = DocumentFile.fromTreeUri(context, treeUri) ?: return@withContext ToolResult(
             callId = "android_list",
@@ -281,6 +340,15 @@ class AndroidListDirectoryTool(
             output = "Cannot access SAF tree URI for resource '$resourceId'. Permission may have been revoked.",
             error = "PERMISSION_DENIED"
         )
+        if (!rootExists(rootDoc)) {
+            return@withContext ToolResult(
+                callId = "android_list",
+                toolName = definition.name,
+                isSuccess = false,
+                output = "SAF provider for resource '$resourceId' is unavailable or its permission was revoked: the granted root does not exist. Re-grant the folder in Diagnostics.",
+                error = "PROVIDER_UNAVAILABLE"
+            )
+        }
 
         val targetDir = if (relativePath.isEmpty()) {
             rootDoc
@@ -336,6 +404,58 @@ class AndroidListDirectoryTool(
 }
 
 // Helpers for SAF traversal and path hygiene
+
+/** READ and READ_WRITE can read/list; a WRITE-only grant cannot. */
+internal fun SafCapability.allowsRead(): Boolean = this != SafCapability.WRITE
+
+/** WRITE and READ_WRITE can write; a READ-only grant cannot. */
+internal fun SafCapability.allowsWrite(): Boolean = this != SafCapability.READ
+
+private fun rootExists(root: DocumentFile): Boolean =
+    runCatching { root.exists() }.getOrDefault(false)
+
+internal const val SAF_MAX_READ_BYTES = 256 * 1024
+
+internal data class BoundedText(val text: String, val truncated: Boolean)
+
+/**
+ * Reads at most [maxBytes] + 1 bytes from [input] (never the whole stream),
+ * reporting truncation when more data exists. When truncated, a trailing
+ * incomplete UTF-8 sequence at the cut point is dropped rather than split.
+ */
+internal fun readBoundedUtf8(input: InputStream, maxBytes: Int = SAF_MAX_READ_BYTES): BoundedText {
+    val buffer = ByteArray(maxBytes + 1)
+    var total = 0
+    while (total < buffer.size) {
+        val read = input.read(buffer, total, buffer.size - total)
+        if (read < 0) break
+        if (read == 0) break
+        total += read
+    }
+    val truncated = total > maxBytes
+    val bytes = if (truncated) trimIncompleteUtf8(buffer.copyOf(maxBytes)) else buffer.copyOf(total)
+    return BoundedText(String(bytes, Charsets.UTF_8), truncated)
+}
+
+private fun trimIncompleteUtf8(bytes: ByteArray): ByteArray {
+    var i = bytes.size - 1
+    var continuation = 0
+    while (i >= 0 && continuation < 3 && (bytes[i].toInt() and 0xC0) == 0x80) {
+        i--
+        continuation++
+    }
+    if (i < 0) return bytes
+    val lead = bytes[i].toInt() and 0xFF
+    val expected = when {
+        lead < 0x80 -> 1
+        lead in 0xC2..0xDF -> 2
+        lead in 0xE0..0xEF -> 3
+        lead in 0xF0..0xF4 -> 4
+        else -> 1
+    }
+    return if (expected > 1 && bytes.size - i < expected) bytes.copyOf(i) else bytes
+}
+
 private fun sanitizeRelativePath(raw: String): String? {
     val clean = raw.trim().replace('\\', '/')
     if (clean.startsWith("/sdcard") || clean.startsWith("/storage") || clean.startsWith("/data")) {

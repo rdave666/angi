@@ -12,6 +12,8 @@ import com.example.angi.domain.models.ComputeUnit
 import com.example.angi.domain.models.ModelDescriptor
 import com.example.angi.domain.models.RuntimeType
 import com.example.angi.domain.tools.ToolCall
+import com.example.angi.domain.tools.argumentsToJsonObject
+import kotlinx.coroutines.CancellationException
 import com.geniex.sdk.GenieXSdk
 import com.geniex.sdk.LlmWrapper
 import com.geniex.sdk.ModelManagerWrapper
@@ -31,6 +33,7 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
@@ -245,6 +248,8 @@ class GenieXInferenceEngine(
                     }
                 }
             }
+        } catch (t: CancellationException) {
+            throw t
         } catch (t: Throwable) {
             send(GenerationEvent.Error(t, "GenieX streaming exception: ${t.localizedMessage}"))
         } finally {
@@ -317,10 +322,12 @@ class GenieXInferenceEngine(
                         val content = buildString {
                             if (msg.toolCall != null) {
                                 append("```tool_code\n")
-                                val argsMap = msg.toolCall.arguments.entries.joinToString(prefix = "{", postfix = "}") { entry ->
-                                    "\"" + entry.key + "\": \"" + entry.value + "\""
-                                }
-                                append("{\"tool\": \"").append(msg.toolCall.name).append("\", \"arguments\": ").append(argsMap).append("}\n```\n")
+                                append(
+                                    JSONObject()
+                                        .put("tool", msg.toolCall.name)
+                                        .put("arguments", argumentsToJsonObject(msg.toolCall.arguments))
+                                        .toString()
+                                ).append("\n```\n")
                             }
                             if (msg.text.isNotEmpty()) {
                                 append(msg.text)
@@ -348,6 +355,8 @@ class GenieXInferenceEngine(
             )
             val output = templateResult.getOrThrow()
             output.formattedText
+        }.also { result ->
+            (result.exceptionOrNull() as? CancellationException)?.let { throw it }
         }
     }
 
@@ -387,13 +396,21 @@ class GenieXInferenceEngine(
             val toolName = json.getString("tool")
             val argsObj = json.optJSONObject("arguments")
             val argsMap = mutableMapOf<String, Any?>()
-            argsObj?.keys()?.forEach { k -> argsMap[k] = argsObj.get(k) }
+            argsObj?.keys()?.forEach { k -> argsMap[k] = jsonValueToKotlin(argsObj.get(k)) }
             ToolCall(
                 id = "call_${System.currentTimeMillis()}",
                 name = toolName,
                 arguments = argsMap
             )
         }.getOrNull()
+    }
+
+    /** Convert org.json values to plain Kotlin types so validation/prompt replay see Map/List/scalars. */
+    private fun jsonValueToKotlin(value: Any?): Any? = when (value) {
+        null, JSONObject.NULL -> null
+        is JSONObject -> value.keys().asSequence().associateWith { jsonValueToKotlin(value.get(it)) }
+        is JSONArray -> (0 until value.length()).map { jsonValueToKotlin(value.get(it)) }
+        else -> value
     }
 
     companion object {

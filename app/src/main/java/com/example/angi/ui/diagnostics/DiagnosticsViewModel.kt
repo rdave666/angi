@@ -208,20 +208,39 @@ class DiagnosticsViewModel(
 
     fun registerSafResource(treeUri: Uri, resourceId: String = "user_documents", displayName: String = "Documents") {
         viewModelScope.launch {
-            safRegistry.register(
-                AndroidSharedResource(
-                    resourceId = resourceId,
-                    displayName = displayName,
-                    treeUriString = treeUri.toString(),
-                    capability = SafCapability.READ_WRITE
+            // READ_WRITE is the requested grant; the registry stores the
+            // capability actually persisted (READ fallback) and throws when
+            // nothing persisted, which must surface instead of crashing.
+            try {
+                safRegistry.register(
+                    AndroidSharedResource(
+                        resourceId = resourceId,
+                        displayName = displayName,
+                        treeUriString = treeUri.toString(),
+                        capability = SafCapability.READ_WRITE
+                    )
                 )
-            )
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _uiState.value = _uiState.value.copy(
+                    environmentActionMessage = "SAF grant not saved: ${e.localizedMessage ?: e.message ?: "unknown error"}"
+                )
+            }
         }
     }
 
     fun revokeSafResource(resourceId: String) {
         viewModelScope.launch {
-            safRegistry.unregister(resourceId)
+            try {
+                safRegistry.unregister(resourceId)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _uiState.value = _uiState.value.copy(
+                    environmentActionMessage = "SAF revoke failed: ${e.localizedMessage ?: e.message ?: "unknown error"}"
+                )
+            }
         }
     }
 

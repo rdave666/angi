@@ -84,7 +84,11 @@ class ProotLauncher(
 ) {
     fun buildArgs(command: String, workingDir: String): Array<String> = buildList {
         add(prootPath)
-        addAll(extraArgs)
+        // Mandatory on Android (protected_hardlinks): hard-coded here so no
+        // caller can omit them; duplicates supplied via extraArgs are dropped.
+        add("--link2symlink")
+        add("-L")
+        addAll(extraArgs.filterNot { it == "--link2symlink" || it == "-L" })
         add("--rootfs=$rootfsPath")
         add("--bind=/dev")
         add("--bind=/proc")
