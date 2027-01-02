@@ -323,6 +323,107 @@ class SecureArchiveExtractorTest {
         assertTrue("resolv.conf must contain nameserver 1.1.1.1", content.contains("nameserver 1.1.1.1"))
     }
 
+    // 9. chained symlink escape: a file entry whose parent is a symlink
+    // planted by an earlier entry must be rejected even though the lexical
+    // path (link/pwned.txt) sits inside the extraction root.
+    @Test
+    fun testChainedSymlinkParentEscapeRejected() {
+        val destDir = tempFolder.newFolder("dest_chained_link")
+        val archiveFile = tempFolder.newFile("chained_link.tar.gz")
+
+        val baos = ByteArrayOutputStream()
+        GZIPOutputStream(baos).use { gzos ->
+            // Entry 1: symlink "link" -> "." (lexically inside the root).
+            gzos.write(createTarHeader("link", 0, '2', linkName = "."))
+            // Entry 2: regular file under the symlinked parent. Lexically
+            // this is dest/link/pwned.txt, but physically "link" is a
+            // symlink, so writes through it must fail closed.
+            val content = "pwned".toByteArray(Charsets.UTF_8)
+            gzos.write(createTarHeader("link/pwned.txt", content.size.toLong(), '0'))
+            gzos.write(content)
+            val pad = (512 - (content.size % 512)) % 512
+            if (pad > 0) gzos.write(ByteArray(pad))
+            gzos.write(ByteArray(1024))
+        }
+        archiveFile.writeBytes(baos.toByteArray())
+
+        val extractor = SecureArchiveExtractor()
+        try {
+            extractor.extractTarGz(archiveFile, destDir)
+            org.junit.Assert.fail("Chained symlink parent escape must be rejected")
+        } catch (expected: SecurityException) {
+            assertTrue(expected.message.orEmpty().contains("symlink"))
+        }
+        assertFalse("Payload must not be written through the symlink parent",
+            File(destDir, "pwned.txt").exists())
+    }
+
+    // 10. oversized GNU long name rejected before allocation
+    @Test
+    fun testOversizedGnuLongNameRejected() {
+        val destDir = tempFolder.newFolder("dest_long_name")
+        val archiveFile = tempFolder.newFile("long_name.tar.gz")
+
+        val oversized = (SecureArchiveExtractor.MAX_GNU_LONG_NAME_BYTES + 1).toInt()
+        val baos = ByteArrayOutputStream()
+        GZIPOutputStream(baos).use { gzos ->
+            gzos.write(createTarHeader("././@LongLink", oversized.toLong(), 'L'))
+            gzos.write(ByteArray(oversized) { 'a'.code.toByte() })
+            val pad = (512 - (oversized % 512)) % 512
+            if (pad > 0) gzos.write(ByteArray(pad))
+            gzos.write(ByteArray(1024))
+        }
+        archiveFile.writeBytes(baos.toByteArray())
+
+        val extractor = SecureArchiveExtractor()
+        try {
+            extractor.extractTarGz(archiveFile, destDir)
+            org.junit.Assert.fail("Oversized GNU long name must be rejected")
+        } catch (expected: SecurityException) {
+            assertTrue(expected.message.orEmpty().contains("GNU long"))
+        }
+    }
+
+    // 11a. total extracted-bytes cap exceeded
+    @Test(expected = SecurityException::class)
+    fun testTotalBytesCapExceededRejected() {
+        val destDir = tempFolder.newFolder("dest_bytes_cap")
+        val archiveFile = tempFolder.newFile("bytes_cap.tar.gz")
+
+        val baos = ByteArrayOutputStream()
+        GZIPOutputStream(baos).use { gzos ->
+            val content = ByteArray(1024) { 'x'.code.toByte() }
+            gzos.write(createTarHeader("big.bin", content.size.toLong(), '0'))
+            gzos.write(content)
+            gzos.write(ByteArray(1024))
+        }
+        archiveFile.writeBytes(baos.toByteArray())
+
+        SecureArchiveExtractor(maxTotalBytes = 16).extractTarGz(archiveFile, destDir)
+    }
+
+    // 11b. entry-count cap exceeded
+    @Test(expected = SecurityException::class)
+    fun testEntryCountCapExceededRejected() {
+        val destDir = tempFolder.newFolder("dest_entries_cap")
+        val archiveFile = tempFolder.newFile("entries_cap.tar.gz")
+
+        val baos = ByteArrayOutputStream()
+        GZIPOutputStream(baos).use { gzos ->
+            for (name in listOf("a.txt", "b.txt", "c.txt")) {
+                val content = "data".toByteArray(Charsets.UTF_8)
+                gzos.write(createTarHeader(name, content.size.toLong(), '0'))
+                gzos.write(content)
+                val pad = (512 - (content.size % 512)) % 512
+                if (pad > 0) gzos.write(ByteArray(pad))
+            }
+            gzos.write(ByteArray(1024))
+        }
+        archiveFile.writeBytes(baos.toByteArray())
+
+        SecureArchiveExtractor(maxEntries = 2).extractTarGz(archiveFile, destDir)
+    }
+
     private fun createTarHeader(
         name: String,
         size: Long = 0L,

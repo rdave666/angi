@@ -17,7 +17,21 @@ import java.util.zip.GZIPInputStream
  * guest-absolute symlinks (e.g. /etc/alternatives/pager), relative symlinks,
  * hardlink fallbacks without host leakage, executable mode bits, and USTAR prefixes.
  */
-class SecureArchiveExtractor {
+class SecureArchiveExtractor(
+    private val maxTotalBytes: Long = MAX_TOTAL_EXTRACTED_BYTES,
+    private val maxEntries: Long = MAX_ENTRIES,
+    private val maxGnuLongNameBytes: Long = MAX_GNU_LONG_NAME_BYTES
+) {
+
+    companion object {
+        // Generous for a Debian/Kali arm64 rootfs (hundreds of MiB, tens of
+        // thousands of files) while still failing closed on decompression
+        // bombs. Injectable so unit tests can exercise the caps cheaply.
+        const val MAX_TOTAL_EXTRACTED_BYTES: Long = 8L * 1024 * 1024 * 1024
+        const val MAX_ENTRIES: Long = 1_000_000L
+        // Linux PATH_MAX for a single long name/link name.
+        const val MAX_GNU_LONG_NAME_BYTES: Long = 4096L
+    }
 
     interface ProgressListener {
         fun onProgress(entriesExtracted: Long, bytesExtracted: Long)
@@ -47,6 +61,7 @@ class SecureArchiveExtractor {
 
         var totalBytes = 0L
         var entryCount = 0L
+        var headerCount = 0L
         val buffer = ByteArray(512)
 
         var nextLongName: String? = null
@@ -63,6 +78,14 @@ class SecureArchiveExtractor {
             }
 
             val header = parseTarHeader(buffer) ?: continue
+
+            // Cap every tar header (including GNU long-name meta entries) so
+            // an archive cannot spin the extractor with endless headers.
+            if (++headerCount > maxEntries) {
+                throw SecurityException(
+                    "Archive extraction limit exceeded: more than $maxEntries entries"
+                )
+            }
 
             // Handle GNU long pathname / long linkname entries
             if (header.typeFlag == TarType.GNU_LONG_NAME) {
@@ -99,10 +122,28 @@ class SecureArchiveExtractor {
 
             when (header.typeFlag) {
                 TarType.DIRECTORY -> {
+                    verifyNoSymlinkParent(destPath, targetPath)
+                    if (Files.isSymbolicLink(targetPath)) {
+                        throw SecurityException(
+                            "Tar entry directory path is an existing symlink: '$rawEntryName'"
+                        )
+                    }
                     Files.createDirectories(targetPath)
+                    verifyNoSymlinkParent(destPath, targetPath)
                 }
                 TarType.REGULAR_FILE, TarType.NORMAL -> {
-                    targetPath.parent?.let { Files.createDirectories(it) }
+                    if (header.size < 0 || totalBytes + header.size > maxTotalBytes) {
+                        throw SecurityException(
+                            "Archive extraction limit exceeded: total extracted bytes would exceed $maxTotalBytes"
+                        )
+                    }
+                    val parentPath = targetPath.parent ?: destPath
+                    verifyNoSymlinkParent(destPath, targetPath)
+                    Files.createDirectories(parentPath)
+                    // Re-check immediately before open: creating parents must
+                    // not have routed us through a planted symlink.
+                    verifyNoSymlinkParent(destPath, targetPath)
+                    verifyCanonicalParentContained(destPath, targetPath)
                     deleteNoFollow(targetPath)
 
                     FileOutputStream(targetPath.toFile()).use { fos ->
@@ -115,6 +156,11 @@ class SecureArchiveExtractor {
                             fos.write(copyBuf, 0, numRead)
                             remaining -= numRead
                             totalBytes += numRead
+                            if (totalBytes > maxTotalBytes) {
+                                throw SecurityException(
+                                    "Archive extraction limit exceeded: total extracted bytes exceeds $maxTotalBytes"
+                                )
+                            }
                         }
                     }
 
@@ -128,7 +174,10 @@ class SecureArchiveExtractor {
                 }
                 TarType.SYMLINK -> {
                     val targetParent = targetPath.parent ?: destPath
+                    verifyNoSymlinkParent(destPath, targetPath)
                     Files.createDirectories(targetParent)
+                    verifyNoSymlinkParent(destPath, targetPath)
+                    verifyCanonicalParentContained(destPath, targetPath)
                     deleteNoFollow(targetPath)
 
                     val cleanLink = rawLinkName.replace('\\', '/')
@@ -166,8 +215,21 @@ class SecureArchiveExtractor {
                         throw SecurityException("Hardlink target escapes extraction root: '$rawLinkName'")
                     }
 
+                    // Source must not be reached through a planted symlink
+                    // parent nor be a symlink itself (createLink/copy would
+                    // otherwise follow it, possibly outside the root).
+                    verifyNoSymlinkParent(destPath, sourcePath)
+                    if (Files.isSymbolicLink(sourcePath)) {
+                        throw SecurityException(
+                            "Hardlink source is a symlink: '$rawLinkName'"
+                        )
+                    }
+
                     val targetParent = targetPath.parent ?: destPath
+                    verifyNoSymlinkParent(destPath, targetPath)
                     Files.createDirectories(targetParent)
+                    verifyNoSymlinkParent(destPath, targetPath)
+                    verifyCanonicalParentContained(destPath, targetPath)
                     deleteNoFollow(targetPath)
 
                     try {
@@ -197,6 +259,48 @@ class SecureArchiveExtractor {
         }
 
         return totalBytes
+    }
+
+    /**
+     * Fail closed if any existing parent component of [targetPath], from
+     * [destPath] down to its parent, is a symlink. A lexical containment
+     * check alone is fooled by chained links: e.g. an earlier `a -> .`
+     * makes `a/evil -> ../outside` look contained while it physically
+     * resolves outside the extraction root. Only existing components are
+     * inspected; components not yet created cannot be symlinks.
+     */
+    private fun verifyNoSymlinkParent(destPath: Path, targetPath: Path) {
+        val parent = targetPath.parent ?: return
+        if (parent == destPath) return
+        val relative = destPath.relativize(parent)
+        if (relative.toString().isEmpty()) return
+        var current = destPath
+        for (part in relative) {
+            current = current.resolve(part)
+            if (Files.isSymbolicLink(current)) {
+                throw SecurityException(
+                    "Tar entry parent path contains a symlink (chained-link escape rejected): '$current'"
+                )
+            }
+            if (!Files.exists(current, LinkOption.NOFOLLOW_LINKS)) break
+        }
+    }
+
+    /**
+     * Defence in depth, run immediately before opening/creating the leaf:
+     * canonicalise the (now existing) parent and re-check containment in
+     * the canonical extraction root.
+     */
+    private fun verifyCanonicalParentContained(destPath: Path, targetPath: Path) {
+        val parent = targetPath.parent ?: destPath
+        if (!Files.exists(parent)) return
+        val canonicalDest = destPath.toFile().canonicalFile.toPath()
+        val canonicalParent = parent.toFile().canonicalFile.toPath()
+        if (!canonicalParent.startsWith(canonicalDest)) {
+            throw SecurityException(
+                "Tar entry parent resolves outside extraction root: '$targetPath'"
+            )
+        }
     }
 
     private fun deleteNoFollow(path: Path) {
@@ -230,6 +334,13 @@ class SecureArchiveExtractor {
     }
 
     private fun readGnuLongEntry(input: InputStream, size: Long): String {
+        // Reject before allocating: a hostile header must not force a huge
+        // allocation (size.toInt() could also overflow to negative).
+        if (size < 0 || size > maxGnuLongNameBytes) {
+            throw SecurityException(
+                "Archive extraction limit exceeded: GNU long name/link entry of $size bytes exceeds limit of $maxGnuLongNameBytes bytes"
+            )
+        }
         val buf = ByteArray(size.toInt())
         readFully(input, buf, 0, buf.size)
         val pad = (512 - (size % 512)) % 512

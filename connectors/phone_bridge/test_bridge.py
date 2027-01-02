@@ -99,8 +99,8 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(result['exit_code'], 0)
 
     def test_bridge_tokens_not_in_child_environment(self):
-        with patch.dict(os.environ, {'ANGI_BRIDGE_WORKER_TOKEN': 'secret'}):
-            result = self.worker.execute({'action': 'shell', 'payload': {'command': 'test -z "$ANGI_BRIDGE_WORKER_TOKEN"'}, 'timeout': 1})
+        with patch.dict(os.environ, {'ANGI_BRIDGE_WORKER_TOKEN': 'secret', 'ANGI_API_TOKEN': 'secret'}):
+            result = self.worker.execute({'action': 'shell', 'payload': {'command': 'test -z "$ANGI_BRIDGE_WORKER_TOKEN" && test -z "$ANGI_API_TOKEN"'}, 'timeout': 1})
         self.assertEqual(result['exit_code'], 0)
 
     def test_atomic_claim_prevents_second_delivery(self):
