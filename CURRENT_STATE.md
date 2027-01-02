@@ -1,8 +1,10 @@
 # ANGI — Current System State
 
 **Current App Version**: `0.2.12` (build auto from CI run number on main)
-**Current branch**: `daex/goal-capability-tool-registry-tools` (PR to `main` pending)
+**Current branch**: `daex/fix-tool-diagnostic-saf-test` (PR to `main` pending)
 **Last Updated**: 2027-01-01
+
+- Fix: Tools-screen diagnostic Test for SAF tools (`android_read_file`/`android_write_file`/`android_list_directory`) no longer invents resourceId `angi-diagnostic-test` (which always failed "not registered / access denied"). It now uses a real granted SAF resource (preferring a writable one for writes) with a relative path, or reports clearly that no shared folder is granted yet.
 
 ## Capability & tool registry + custom skills (this branch, not device-verified)
 

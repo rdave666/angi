@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.AngiApp
 import com.example.angi.domain.tools.RegisteredTool
+import com.example.angi.domain.saf.SafCapability
 import com.example.angi.domain.tools.ToolDefinition
 import com.example.angi.domain.tools.ToolExecutor
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -31,6 +32,7 @@ class ToolsViewModel : ViewModel() {
     private val toolRegistry = AngiApp.instance.toolRegistry
     private val settingsRepo = AngiApp.instance.settingsRepository
     private val toolExecutor = AngiApp.instance.toolExecutor
+    private val safRegistry = AngiApp.instance.androidSharedResourceRegistry
 
     private val _uiState = MutableStateFlow(ToolsUiState())
     val uiState: StateFlow<ToolsUiState> = _uiState.asStateFlow()
@@ -77,9 +79,21 @@ class ToolsViewModel : ViewModel() {
         val definition = toolRegistry.getRegistered(name)?.definition
         viewModelScope.launch {
             _uiState.value = _uiState.value.copy(testOutput = "Executing $name...")
+            val arguments = sampleArguments(name, definition)
+            if (arguments == null) {
+                // SAF tools need a real user-granted folder; never invent a
+                // resourceId (that produced the misleading
+                // "angi-diagnostic-test is not registered / access denied").
+                _uiState.value = _uiState.value.copy(
+                    testOutput = "Skipped — not a tool failure: $name needs a user-granted " +
+                        "shared folder (SAF), but none is registered yet. Grant one in " +
+                        "Diagnostics (shared folders / SAF), then tap Test again."
+                )
+                return@launch
+            }
             val result = toolExecutor.execute(
                 toolName = name,
-                arguments = sampleArguments(definition),
+                arguments = arguments,
                 confirmed = true
             )
             _uiState.value = _uiState.value.copy(
@@ -92,19 +106,44 @@ class ToolsViewModel : ViewModel() {
         }
     }
 
-    private fun sampleArguments(definition: ToolDefinition?): Map<String, Any?> {
+    /**
+     * Sample arguments for a diagnostic run, or null when the tool needs a
+     * SAF resourceId but no shared folder is registered yet. For SAF tools
+     * a real granted resource is used (a writable one for writes) and paths
+     * stay relative to that folder.
+     */
+    private suspend fun sampleArguments(toolName: String, definition: ToolDefinition?): Map<String, Any?>? {
         if (definition == null) return emptyMap()
+        val diagnosticResourceId = if ("resourceId" in definition.parameters) {
+            val resources = runCatching { safRegistry.getAll() }.getOrDefault(emptyList())
+            val chosen = if (toolName == "android_write_file") {
+                resources.firstOrNull { it.capability != SafCapability.READ } ?: resources.firstOrNull()
+            } else {
+                resources.firstOrNull()
+            }
+            chosen?.resourceId ?: return null
+        } else {
+            null
+        }
+        // Unique per run for SAF writes: a fixed name could overwrite a
+        // pre-existing user file with that name in the granted folder.
+        val samplePath = if (toolName.startsWith("android_")) {
+            "angi_diagnostic_test_" + java.util.UUID.randomUUID().toString().take(8) + ".txt"
+        } else {
+            "/workspace/angi_diagnostic_test.txt"
+        }
         return definition.requiredParameters.associateWith { param ->
             val type = definition.parameters[param]?.type?.lowercase().orEmpty()
             when {
                 type == "integer" || type == "int" -> 1
                 type == "number" || type == "float" || type == "double" -> 1.0
                 type == "boolean" || type == "bool" -> true
+                param == "resourceId" -> diagnosticResourceId.orEmpty()
                 param.contains("url", ignoreCase = true) -> "https://example.com"
                 param == "text" || param.contains("message", ignoreCase = true) ||
                     param.contains("content", ignoreCase = true) -> "ANGI diagnostic test message."
                 param.contains("path", ignoreCase = true) || param == "file" || param == "filename" ->
-                    "/workspace/angi_diagnostic_test.txt"
+                    samplePath
                 param.contains("package", ignoreCase = true) -> "com.example.angi"
                 else -> "angi-diagnostic-test"
             }
