@@ -10,7 +10,9 @@ import com.example.angi.domain.saf.SafCapability
 import com.example.angi.domain.tools.RegisteredTool
 import com.example.angi.domain.tools.ToolDefinition
 import com.example.angi.domain.tools.ToolExecutor
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -31,6 +33,14 @@ data class ToolsUiState(
     val tools: List<ToolItemState> = emptyList(),
     val testOutput: String? = null
 )
+
+/**
+ * Diagnostic arguments for `android_list_directory`: the granted folder's
+ * root only (empty relativePath). A random sample subpath would always fail
+ * with DIRECTORY_NOT_FOUND and say nothing about the grant itself.
+ */
+internal fun buildSafListDiagnosticArguments(resourceId: String): Map<String, Any?> =
+    mapOf("resourceId" to resourceId, "relativePath" to "")
 
 class ToolsViewModel : ViewModel() {
 
@@ -138,6 +148,16 @@ class ToolsViewModel : ViewModel() {
             }.getOrDefault(false)
         }
 
+    private suspend fun diagnosticFileExists(resource: AndroidSharedResource, fileName: String): Boolean =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val root = DocumentFile.fromTreeUri(
+                    AngiApp.instance.applicationContext, Uri.parse(resource.treeUriString)
+                ) ?: return@runCatching false
+                root.findFile(fileName)?.exists() == true
+            }.getOrDefault(false)
+        }
+
     /**
      * SAF write/read diagnostic as a real round-trip: write a uniquely named
      * file, optionally read it back, then delete exactly that file. A lone
@@ -176,42 +196,57 @@ class ToolsViewModel : ViewModel() {
             return
         }
         val resource = writableResource
-        val fileName = "angi_diagnostic_test_" + java.util.UUID.randomUUID().toString().take(8) + ".txt"
+        // Full UUID: a truncated/short name could collide with (and overwrite,
+        // then delete) a pre-existing user file in the granted folder.
+        val fileName = "angi_diagnostic_test_" + java.util.UUID.randomUUID().toString() + ".txt"
+        if (diagnosticFileExists(resource, fileName)) {
+            setTestOutput(
+                "Skipped — not a tool failure: diagnostic file '$fileName' already exists in " +
+                    "'${resource.displayName}'; refusing to overwrite or delete it. Tap Test again for a new name."
+            )
+            return
+        }
         val content = "ANGI diagnostic test message."
         val writeArgs = mapOf<String, Any?>(
             "resourceId" to resource.resourceId,
             "relativePath" to fileName,
             "content" to content
         )
-        val writeResult = toolExecutor.execute("android_write_file", writeArgs, confirmed = true)
-        if (!writeResult.isSuccess) {
-            setTestOutput(
+        var body = ""
+        var cleaned = false
+        try {
+            val writeResult = toolExecutor.execute("android_write_file", writeArgs, confirmed = true)
+            body = if (!writeResult.isSuccess) {
                 if (requested == "android_read_file") {
-                    "Tool: $requested\nArguments: $writeArgs\n" +
-                        "Skipped round-trip preparation (${writeResult.error ?: "error"}): " +
+                    "Skipped round-trip preparation (${writeResult.error ?: "error"}): " +
                         "android_read_file was not invoked. Preparation write failed: ${writeResult.output}"
                 } else {
-                    "Tool: $requested\nArguments: $writeArgs\n" +
-                        "Failed (${writeResult.error ?: "error"}): could not write diagnostic file: ${writeResult.output}"
+                    "Failed (${writeResult.error ?: "error"}): could not write diagnostic file: ${writeResult.output}"
                 }
-            )
-            return
-        }
-        var body = if (requested == "android_write_file") {
-            "Success: wrote diagnostic file '$fileName' to '${resource.displayName}'."
-        } else {
-            val readArgs = mapOf<String, Any?>(
-                "resourceId" to resource.resourceId,
-                "relativePath" to fileName
-            )
-            val readResult = toolExecutor.execute("android_read_file", readArgs, confirmed = true)
-            if (readResult.isSuccess && readResult.output.contains(content)) {
-                "Success: wrote '$fileName', read it back verbatim, round-trip verified."
+            } else if (requested == "android_write_file") {
+                "Success: wrote diagnostic file '$fileName' to '${resource.displayName}'."
             } else {
-                "Failed (${readResult.error ?: "error"}): read-back mismatch: ${readResult.output}"
+                val readArgs = mapOf<String, Any?>(
+                    "resourceId" to resource.resourceId,
+                    "relativePath" to fileName
+                )
+                val readResult = toolExecutor.execute("android_read_file", readArgs, confirmed = true)
+                if (readResult.isSuccess && readResult.output.contains(content)) {
+                    "Success: wrote '$fileName', read it back verbatim, round-trip verified."
+                } else {
+                    "Failed (${readResult.error ?: "error"}): read-back mismatch: ${readResult.output}"
+                }
             }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            body = "Failed: diagnostic round-trip error: ${e.localizedMessage}"
+        } finally {
+            // Runs on every path out of the round-trip, including a failed or
+            // partial write (which may have created the file) and cancellation:
+            // deleting a name that was never created is a no-op success.
+            cleaned = withContext(NonCancellable) { deleteDiagnosticFile(resource, fileName) }
         }
-        val cleaned = deleteDiagnosticFile(resource, fileName)
         body += if (cleaned) {
             "\nCleaned up: diagnostic file deleted."
         } else {
@@ -243,10 +278,15 @@ class ToolsViewModel : ViewModel() {
         } else {
             null
         }
+        // SAF list diagnostic targets the granted root, never a random sample
+        // subpath (which would always fail DIRECTORY_NOT_FOUND).
+        if (toolName == "android_list_directory" && diagnosticResourceId != null) {
+            return buildSafListDiagnosticArguments(diagnosticResourceId)
+        }
         // Unique per run for SAF writes: a fixed name could overwrite a
         // pre-existing user file with that name in the granted folder.
         val samplePath = if (toolName.startsWith("android_")) {
-            "angi_diagnostic_test_" + java.util.UUID.randomUUID().toString().take(8) + ".txt"
+            "angi_diagnostic_test_" + java.util.UUID.randomUUID().toString() + ".txt"
         } else {
             "/workspace/angi_diagnostic_test.txt"
         }
