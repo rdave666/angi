@@ -27,8 +27,10 @@ import com.example.angi.domain.tools.ToolExecutor
 import com.example.angi.domain.tools.ToolParameter
 import com.example.angi.domain.tools.ToolRegistry
 import com.example.angi.domain.tools.ToolResult
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
@@ -115,7 +117,8 @@ class ConversationServiceTest {
         param: String,
         confirm: Boolean = false,
         private val success: Boolean = true,
-        private val hang: Boolean = false
+        private val hang: Boolean = false,
+        private val throwCancellation: Boolean = false
     ) : AngiTool {
         override val definition = ToolDefinition(
             name = name,
@@ -127,6 +130,7 @@ class ConversationServiceTest {
         val executions = AtomicInteger(0)
         override suspend fun execute(arguments: Map<String, Any?>, context: ToolExecutionContext): ToolResult {
             executions.incrementAndGet()
+            if (throwCancellation) throw CancellationException("stub tool cancellation")
             if (hang) delay(3_600_000L)
             return ToolResult(
                 callId = definition.name, toolName = definition.name, isSuccess = success,
@@ -165,7 +169,7 @@ class ConversationServiceTest {
             inferenceEngine = engine,
             toolRegistry = registry,
             toolExecutor = ToolExecutor(registry, settingsRepo),
-            scope = CoroutineScope(Dispatchers.Default)
+            scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
         )
         return Harness(service, repo, models, engine)
     }
@@ -332,5 +336,71 @@ class ConversationServiceTest {
             it is Message.Tool && it.result.callId == assistant.toolCall?.id
         }
         assertTrue("tool message must follow the assistant call", toolIndex > messages.indexOf(assistant))
+    }
+
+    @Test
+    fun `engine runtime exception ends in Failed not stuck busy and next send runs`() {
+        val h = harness(emptyList())
+        h.engine.script = {
+            flow { throw RuntimeException("engine boom") }
+        }
+        assertTrue(h.service.sendUserMessage("conv-1", "hello", emptyList()))
+        assertTrue(awaitCondition { h.service.generationState.value is GenerationState.Failed })
+        val failed = h.service.generationState.value as GenerationState.Failed
+        assertTrue("failed state must carry the error", failed.error.contains("engine boom"))
+
+        // Regression: the failed run must not latch busy or deaden the scope.
+        h.engine.script = { plainFlow("recovered") }
+        assertTrue(h.service.sendUserMessage("conv-1", "again", emptyList()))
+        assertTrue(awaitCondition {
+            h.repo.messages().filterIsInstance<Message.Assistant>().any { it.text == "recovered" }
+        })
+        assertTrue(awaitCondition { h.service.generationState.value is GenerationState.Idle })
+        assertEquals(2, h.repo.messages().filterIsInstance<Message.User>().size)
+    }
+
+    @Test
+    fun `token-current tool cancellation ends non-busy and next send runs`() {
+        val tool = StubTool("device_info", "item", throwCancellation = true)
+        val h = harness(listOf(tool))
+        h.engine.script = { index ->
+            if (index == 0) toolRequestFlow(ToolCall("c0", "device_info", mapOf("item" to "x")))
+            else plainFlow("recovered")
+        }
+        assertTrue(h.service.sendUserMessage("conv-1", "run it", emptyList()))
+        // The CancellationException escapes tool execution (after the STOPPED
+        // synthetic answers the orphan call); the launch must still publish a
+        // terminal state instead of latching ExecutingTool.
+        assertTrue(awaitCondition { h.service.generationState.value is GenerationState.Idle })
+        val tools = h.repo.messages().filterIsInstance<Message.Tool>()
+        assertTrue(tools.any { it.result.error == "STOPPED" && it.result.callId == "c0" })
+
+        assertTrue(h.service.sendUserMessage("conv-1", "again", emptyList()))
+        assertTrue(awaitCondition {
+            h.repo.messages().filterIsInstance<Message.Assistant>().any { it.text == "recovered" }
+        })
+        assertTrue(awaitCondition { h.service.generationState.value is GenerationState.Idle })
+    }
+
+    @Test
+    fun `stop from idle or failed does not publish stopping`() {
+        val h = harness(emptyList())
+        assertEquals(GenerationState.Idle, h.service.generationState.value)
+        h.service.stopGeneration()
+        assertEquals(GenerationState.Idle, h.service.generationState.value)
+
+        h.engine.script = {
+            flow { throw RuntimeException("engine boom") }
+        }
+        assertTrue(h.service.sendUserMessage("conv-1", "hello", emptyList()))
+        assertTrue(awaitCondition { h.service.generationState.value is GenerationState.Failed })
+        // Failed is published from the catch just before that job unwinds; let
+        // it finish so the job is observably no longer active.
+        Thread.sleep(100)
+        h.service.stopGeneration()
+        assertTrue(
+            "failed state must be preserved, not flashed through Stopping",
+            h.service.generationState.value is GenerationState.Failed
+        )
     }
 }
