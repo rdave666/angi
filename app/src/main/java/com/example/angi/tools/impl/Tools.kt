@@ -192,7 +192,7 @@ class WebFetchTool : AngiTool {
             throw e
         } catch (e: Throwable) {
             // OkHttp surfaces our cancellation as IOException("Canceled").
-            if (call.isCanceled) throw CancellationException("Web fetch cancelled").apply { initCause(e) }
+            if (call.isCanceled()) throw CancellationException("Web fetch cancelled").apply { initCause(e) }
             ToolResult(
                 callId = "fetch",
                 toolName = definition.name,

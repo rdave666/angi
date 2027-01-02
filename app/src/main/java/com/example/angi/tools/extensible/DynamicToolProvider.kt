@@ -208,7 +208,7 @@ class DynamicToolProvider(
             } catch (e: Throwable) {
                 // A call we cancelled because our coroutine was cancelled surfaces
                 // as IOException("Canceled"); that is cancellation, not a network error.
-                if (call.isCanceled) throw CancellationException("HTTP tool call cancelled").apply { initCause(e) }
+                if (call.isCanceled()) throw CancellationException("HTTP tool call cancelled").apply { initCause(e) }
                 when {
                     e is SecurityException && e.message?.startsWith("HOST_NOT_ALLOWED") == true ->
                         failure("HOST_NOT_ALLOWED", e.message ?: "Host not allowed")
