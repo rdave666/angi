@@ -2,6 +2,7 @@ package com.example
 
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.AnimatedVisibility
@@ -28,7 +29,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
@@ -85,7 +86,7 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun AngiMainApp() {
-    var currentDestination by remember { mutableStateOf(AngiNavDestination.CHAT) }
+    var currentDestination by rememberSaveable { mutableStateOf(AngiNavDestination.CHAT) }
 
     val chatViewModel: ChatViewModel = viewModel()
     val modelViewModel: ModelViewModel = viewModel()
@@ -93,6 +94,10 @@ fun AngiMainApp() {
     val consoleViewModel: ConsoleViewModel = viewModel()
     val settingsViewModel: SettingsViewModel = viewModel()
     val diagnosticsViewModel: DiagnosticsViewModel = viewModel()
+
+    BackHandler(enabled = currentDestination != AngiNavDestination.CHAT) {
+        currentDestination = AngiNavDestination.CHAT
+    }
 
     val density = LocalDensity.current
     val imeVisible = WindowInsets.ime.getBottom(density) > 0
