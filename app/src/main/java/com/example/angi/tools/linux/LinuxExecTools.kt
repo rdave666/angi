@@ -7,8 +7,14 @@ import com.example.angi.domain.tools.ToolExecutionContext
 import com.example.angi.domain.tools.ToolParameter
 import com.example.angi.domain.tools.ToolResult
 import com.example.angi.runtime.proot.LinuxSandboxManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Real Linux execution tool powered by PRoot and Debian ARM64.
@@ -89,42 +95,58 @@ class LinuxExecTool(
 
         if (fresh) {
             val launcher = sandboxManager.defaultLauncher
-            val result = launcher.execute(
-                command = command,
-                timeoutSeconds = timeoutSeconds,
-                workingDir = workingDir ?: "/root",
-                extraEnv = envMap
-            )
-            val output = buildString {
-                if (result.stdout.isNotEmpty()) append(result.stdout)
-                if (result.stderr.isNotEmpty()) {
-                    if (isNotEmpty()) append('\n')
-                    append("[stderr]\n").append(result.stderr)
-                }
+            // Blocking execute() ignores coroutine cancellation, and a Job
+            // completion handler would only fire after waitFor() returns —
+            // too late. Instead run execute() on a child deferred and await()
+            // it here: await() throws CancellationException promptly when this
+            // coroutine is cancelled, and the catch below destroys the process
+            // so the blocked waitFor() on the IO thread returns. The process
+            // only exists after execute() starts it, hence the ref + hook for
+            // the cancel-before-start race.
+            val processRef = AtomicReference<Process?>()
+            val job = currentCoroutineContext()[Job]
+            val deferred = async(Dispatchers.IO) {
+                launcher.execute(
+                    command = command,
+                    timeoutSeconds = timeoutSeconds,
+                    workingDir = workingDir ?: "/root",
+                    extraEnv = envMap,
+                    onProcessStarted = { process ->
+                        processRef.set(process)
+                        if (job?.isCancelled == true) process.destroyForcibly()
+                    }
+                )
             }
-            return@withContext ToolResult(
-                callId = "linux_exec",
-                toolName = definition.name,
-                isSuccess = result.success,
-                output = output.ifEmpty { "(Process finished with exit code ${result.exitCode})" },
-                error = if (!result.success) result.error ?: "Process exited with code ${result.exitCode}" else null
-            )
+            try {
+                val result = deferred.await()
+                currentCoroutineContext().ensureActive()
+                val output = buildString {
+                    if (result.stdout.isNotEmpty()) append(result.stdout)
+                    if (result.stderr.isNotEmpty()) {
+                        if (isNotEmpty()) append('\n')
+                        append("[stderr]\n").append(result.stderr)
+                    }
+                }
+                return@withContext ToolResult(
+                    callId = "linux_exec",
+                    toolName = definition.name,
+                    isSuccess = result.success,
+                    output = output.ifEmpty { "(Process finished with exit code ${result.exitCode})" },
+                    error = if (!result.success) result.error ?: "Process exited with code ${result.exitCode}" else null
+                )
+            } catch (e: CancellationException) {
+                processRef.get()?.destroyForcibly()
+                throw e
+            } finally {
+                processRef.set(null)
+            }
         }
 
         // Persistent shell path using real conversation ID
         val convId = context.conversationId
         val shell = sandboxManager.shellFor(convId)
 
-        // Build command wrapper if workingDir or env specified
-        val prefix = buildString {
-            if (workingDir != null) {
-                append("cd ").append(shellSingleQuote(workingDir)).append(" && ")
-            }
-            envMap.forEach { (k, v) ->
-                append(shellSingleQuote(k)).append('=').append(shellSingleQuote(v)).append(' ')
-            }
-        }
-        val fullCommand = if (prefix.isEmpty()) command else "$prefix$command"
+        val fullCommand = buildPersistentCommand(command, workingDir, envMap)
 
         val runResult = shell.run(fullCommand, timeoutSeconds)
         val success = runResult["success"] as? Boolean ?: false
@@ -153,7 +175,34 @@ class LinuxExecTool(
         )
     }
 
-    private fun shellSingleQuote(value: String): String = "'" + value.replace("'", "'\\''") + "'"
+    internal companion object {
+        fun shellSingleQuote(value: String): String = "'" + value.replace("'", "'\\''") + "'"
+
+        private val SHELL_IDENTIFIER = Regex("[A-Za-z_][A-Za-z0-9_]*")
+
+        /**
+         * Prefix for the persistent shell. Env vars are exported (unquoted
+         * key, quoted value) so they apply to the whole command line, not
+         * just its first simple command; keys that are not valid shell
+         * identifiers cannot be exported and are skipped.
+         */
+        fun buildPersistentCommand(
+            command: String,
+            workingDir: String?,
+            envMap: Map<String, String>
+        ): String = buildString {
+            if (workingDir != null) {
+                append("cd ").append(shellSingleQuote(workingDir)).append(" && ")
+            }
+            val exports = envMap.entries
+                .filter { (k, _) -> SHELL_IDENTIFIER.matches(k) }
+                .joinToString(" ") { (k, v) -> "${k}=${shellSingleQuote(v)}" }
+            if (exports.isNotEmpty()) {
+                append("export ").append(exports).append(" && ")
+            }
+            append(command)
+        }
+    }
 }
 
 class LinuxProcessStatusTool(
